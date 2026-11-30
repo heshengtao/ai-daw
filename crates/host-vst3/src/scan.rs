@@ -145,7 +145,10 @@ pub fn load_clap_plugin(
 ///
 /// 正常插件读元数据远用不到一秒；Waves / iZotope 这类在加载时会弹模态框把扫描线程卡死，
 /// 超时后直接杀掉探针子进程，扫描继续往下走。
-const VST3_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+///
+/// 20 秒而不是 10 秒：采样器类插件冷启动很慢（实测 Kontakt 8.14 读一次元数据要 6.6 秒，
+/// 冷盘/机械盘上还会更久），10 秒留给它们的余量太小，会被误判成「探针超时」而跳过。
+const VST3_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// 扫描时被跳过的插件（崩溃 / 超时 / 探测失败）。
 #[derive(Debug, Clone, Serialize, Deserialize)]

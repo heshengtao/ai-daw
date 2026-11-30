@@ -200,12 +200,26 @@ pub fn place(_window: NativeWindow, _anchor: Option<NativeWindow>) {}
 /// 接到前台线程的输入队列上再试一次——这是宿主替插件窗口抢焦点时的标准做法。
 #[cfg(target_os = "windows")]
 pub fn raise(window: NativeWindow) {
-    use winapi::um::processthreadsapi::GetCurrentThreadId;
+    use winapi::um::processthreadsapi::{GetCurrentProcessId, GetCurrentThreadId};
     use winapi::um::winuser::{
         AttachThreadInput, BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
-        IsIconic, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOP, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SW_RESTORE,
+        IsIconic, IsWindow, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOP, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE,
     };
+
+    // 句柄可能已经失效（插件被换掉 / 模块卸载后窗口跟着没了）。这时**绝不能**再对句柄动手：
+    // `SetForegroundWindow` 遇到「属于别人、且线程不响应」的窗口会把调用方也拖住，界面看起来
+    // 就像卡死。先确认它还是本进程里这扇窗，再操作。
+    unsafe {
+        if IsWindow(window as _) == 0 {
+            return;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window as _, &mut pid);
+        if pid != GetCurrentProcessId() {
+            return;
+        }
+    }
 
     // SAFETY: 句柄来自本进程；全是窗口管理调用，没有内存所有权转移。
     unsafe {

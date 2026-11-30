@@ -1977,7 +1977,11 @@ pub(crate) struct ReadTextArgs {
     path: String,
 }
 
-/// AI 写歌（YuE2）：风格 + 歌词（或 ABC 谱）→ 新轨道 / 谱面 / 语义码。
+/// AI 写歌：风格 + 歌词（或 ABC 谱 / 参考音频 / MIDI）→ 新轨道 / 谱面 / 语义码。
+///
+/// 能跑哪几家由 `model` 决定（YuE2 / ACE-Step / HeartMuLa / MiniMax Music 3 /
+/// Stable Audio / Magenta RealTime 2 / MuLaCover）；后四家不吃 ABC / 语义码，只吃
+/// 「描述 + 歌词」或「歌词 + 参考音频 / MIDI」。
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct ComposeSongArgs {
     /// 风格标签（逗号分隔，例如 `pop, female vocal, city pop`）。
@@ -2033,6 +2037,19 @@ pub(crate) struct ComposeSongArgs {
     /// 新轨道名。
     #[serde(default)]
     name: Option<String>,
+    /// 参考音频（WAV 路径）：Stable Audio 的 init-audio / 风格参考、Magenta 的风格参考、
+    /// MuLaCover 的参考翻唱。与 `melody_file` / `chord_file` 互斥。
+    #[serde(default)]
+    audio: Option<String>,
+    /// MuLaCover 的旋律 MIDI（与 `chord_file` 同时给才有效）。
+    #[serde(default)]
+    melody_file: Option<String>,
+    /// MuLaCover 的和弦 MIDI。
+    #[serde(default)]
+    chord_file: Option<String>,
+    /// 风格标签（HeartMuLa / MuLaCover 的 `tags`，逗号分隔）；省略 = 用 `style`。
+    #[serde(default)]
+    tags: Option<String>,
 }
 
 /// 录音转谱（SheetSage2）：把一条音频轨 / 一个文件转成 ABC 谱。
@@ -2304,7 +2321,7 @@ pub(crate) mod tools {
 
     pub(crate) fn get_project(app: &AppHandle) -> Result<String, String> {
         let project = app
-            .state::<AppState>()
+            .state::<Arc<AppState>>()
             .engine
             .lock()
             .unwrap()
@@ -3153,7 +3170,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
     /// 轨道效果链的可读形式（`0:内置混响 → 1:JC303 Overdrive`），用于写操作的回执。
     fn effect_chain(app: &AppHandle, track: u64) -> Result<String, String> {
         let project = app
-            .state::<AppState>()
+            .state::<Arc<AppState>>()
             .engine
             .lock()
             .unwrap()
@@ -3351,7 +3368,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             return Err("params 为空：至少给一个参数（或 reset=true 复位全部参数）".into());
         }
         let project = app
-            .state::<AppState>()
+            .state::<Arc<AppState>>()
             .engine
             .lock()
             .unwrap()
@@ -3514,7 +3531,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
         let mut state: Vec<u8> = Vec::new();
         if let Some(track_id) = args.track {
             let project = app
-                .state::<AppState>()
+                .state::<Arc<AppState>>()
                 .engine
                 .lock()
                 .unwrap()
@@ -3703,7 +3720,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
     ) -> Result<String, String> {
         let before = note_count(app, args.track, args.clip)?;
         let project = app
-            .state::<AppState>()
+            .state::<Arc<AppState>>()
             .engine
             .lock()
             .unwrap()
@@ -3791,7 +3808,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
     /// 当前片段里的音符数（用于算「这次加了 / 删了几个」）。
     fn note_count(app: &AppHandle, track: u64, clip: u64) -> Result<usize, String> {
         let project = app
-            .state::<AppState>()
+            .state::<Arc<AppState>>()
             .engine
             .lock()
             .unwrap()
@@ -3886,7 +3903,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
         extra: serde_json::Value,
     ) -> Result<String, String> {
         let project = app
-            .state::<AppState>()
+            .state::<Arc<AppState>>()
             .engine
             .lock()
             .unwrap()
@@ -3922,7 +3939,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
         let mut notes: Vec<Note> = args.notes.iter().map(|n| n.to_note()).collect();
         // 放置吸附：只吸**起点**（时值由调用方按网格算好；偏移是演奏姿态，更不该被吸）。
         let project_before = app
-            .state::<AppState>()
+            .state::<Arc<AppState>>()
             .engine
             .lock()
             .unwrap()
@@ -4255,7 +4272,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
                 .ok_or_else(|| format!("未知 mode：{text}（可选 fold / report）"))?,
         };
         let project = app
-            .state::<AppState>()
+            .state::<Arc<AppState>>()
             .engine
             .lock()
             .unwrap()
@@ -4461,7 +4478,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             return Err("clips 至少要有两个片段".into());
         }
         let project = app
-            .state::<AppState>()
+            .state::<Arc<AppState>>()
             .engine
             .lock()
             .unwrap()
@@ -5848,7 +5865,8 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             path: args.path,
         };
         // 走同步实现：MCP 本来就在自己的线程上，不必再套一层 async 命令。
-        let entry = crate::voices::save(app, &app.state::<crate::state::AppState>(), request)?;
+        let state = app.state::<Arc<AppState>>();
+        let entry = crate::voices::save(app, &state, request)?;
         Ok(format!(
             "已存入人声音色库「{}」：{} 秒（id {}）。之后用 sing_song 的 reference_voice 引用它。",
             entry.name,
@@ -5975,7 +5993,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
 
     pub(crate) fn audio_waveform(app: &AppHandle, args: WaveformArgs) -> Result<String, String> {
         let values = app
-            .state::<AppState>()
+            .state::<Arc<AppState>>()
             .assets
             .waveform(&args.path, args.buckets)
             .map_err(|e| e.to_string())?;
@@ -6419,6 +6437,10 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             // MCP 不暴露纯器乐开关：要纯器乐的 agent 应该自己给出器乐谱。
             instrumental: None,
             name: args.name,
+            audio: args.audio,
+            melody_file: args.melody_file,
+            chord_file: args.chord_file,
+            tags: args.tags,
         };
         crate::yue_engine::compose_blocking(app, request)
     }
@@ -6787,7 +6809,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             tool_def!("stop_yue_engine", "停止 YuE2 引擎（同时结束在跑的生成）。"),
             tool_def!("get_yue_engine_log", "读引擎日志尾部（默认 200 行）——定位「为什么起不来 / 为什么没声音」。", EngineLogArgs),
             tool_def!("set_yue_cuda_perf", "切换 YuE2 的 CUDA 性能档：开 = 更快但更吃显存，关 = 省显存。", CudaPerfArgs),
-            tool_def!("compose_song", "**AI 写歌（YuE2）**：风格 + 歌词（或直接给 ABC 谱）→ 新轨道 / 谱面 / 语义码。`stop_after=abc` 只写谱（不入轨，配合 `read_yue_score` 取回文本）、`semantic` 连语义码一起出（续写、精确复现用）、默认 `audio` 出整首歌。`cot` 选符号路线，`abc_sampling` / `semantic_sampling` 各 7 个采样旋钮。需要引擎已启动（start_yue_engine）且模型就位（get_capabilities）。离线渲染，一首歌几分钟起步；`cancel_ai_task` 可中止。", ComposeSongArgs),
+            tool_def!("compose_song", "**AI 写歌（7 个本地家族）**：风格 + 歌词（或 ABC 谱 / 参考音频 / MIDI）→ 新轨道 / 谱面 / 语义码。`stop_after=abc` 只写谱（不入轨，配合 `read_yue_score` 取回文本）、`semantic` 连语义码一起出（续写、精确复现用）、默认 `audio` 出整首歌。`cot` 选符号路线，`abc_sampling` / `semantic_sampling` 各 7 个采样旋钮。需要引擎已启动（start_yue_engine）且模型就位（get_capabilities）。离线渲染，一首歌几分钟起步；`cancel_ai_task` 可中止。`model` 决定家族：YuE2 / ACE-Step / HeartMuLa / MiniMax Music 3 / Stable Audio / Magenta RealTime 2 / MuLaCover；只有 YuE2 有 ABC 谱与语义码，其余只吃「描述 + 歌词」或「歌词 + 参考音频 / MIDI」。", ComposeSongArgs),
             tool_def!("transcribe_score", "**录音转谱（SheetSage2）**：把一条音频轨或一个 WAV 文件转成 **ABC 谱**（YuE2 翻唱的第一步：转谱 → compose_song 给 `abc_file` + `cot=melody` 按谱重唱）。需要 2.5 GB 的 SheetSage2 权重（管理器里下载）。会先停掉写歌引擎腾显存，跑完自动结束；一首 3 分钟的歌约 1–3 分钟。", TranscribeScoreArgs),
             tool_def!("read_yue_score", "读一份生成时落盘的产物（`.abc` / `.semantic.json` / 生成记录 `.json`），返回文本。", ReadTextArgs),
             tool_def!("midi_to_abc", "**MIDI 片段 → ABC 谱**（翻唱的 MIDI 参考）：旋律已在工程里就不必用 SheetSage2 听一遍，零推理、瞬间完成；返回 `abc` / `lyrics` / `bars` / `notes`，把 `abc` 给 `compose_song(abc=…, cot=\"melody\")` 就是按这段 MIDI 重唱。", MidiToAbcArgs),

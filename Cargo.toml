@@ -2,6 +2,12 @@
 resolver = "2"
 members = ["crates/child-guard", "crates/ipc", "crates/plugin-api", "crates/synth", "crates/instruments", "crates/effects", "crates/engine", "crates/asset", "crates/host-vst3", "crates/analysis", "crates/local-ai", "crates/mastering", "crates/aidaw", "crates/vst3-helper", "crates/extensions", "crates/daemon"]
 
+# 本地补丁：`vst3-host` 0.11.1 在 `IPlugView::getSize` 失败时会放弃开界面，Kontakt 8 正好
+# 命中（它在 attached 之前不报尺寸）。`vendor/vst3-host` 是原版逐字拷贝（MIT，见其 LICENSE），
+# 只改了那一处，见 `src/internal/plugin_impl.rs` 的 [AI DAW patch] 注释。
+[patch.crates-io]
+vst3-host = { path = "vendor/vst3-host" }
+
 [workspace.package]
 version = "1.9.0"
 edition = "2021"

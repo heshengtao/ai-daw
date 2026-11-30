@@ -9,7 +9,9 @@ name = "vst3-host-helper"
 path = "src/main.rs"
 
 # 扫描隔离探针：每个插件单独起一个进程读元数据，插件崩了只死子进程。
-# 同样抄自 `vst3-host` 0.9.0（`src/bin/vst3-host-probe.rs`），见 NOTICE。
+# 同样抄自 `vst3-host` 的 `src/bin/vst3-host-probe.rs`，见 NOTICE。
+# 版本必须与 `crates/host-vst3` 保持一致：探针解析的就是那边要装载的插件元数据，
+# 0.9 会把 Kontakt 8（getCompatibilityJSON 返回 kResultFalse）判成加载失败。
 [[bin]]
 name = "vst3-host-probe"
 path = "src/probe.rs"
@@ -17,7 +19,7 @@ path = "src/probe.rs"
 [dependencies]
 # 隔离协议本身（`HostCommand` / `HostResponse` / `ProtocolChannel`）由该 crate 提供；
 # 必须启用 `process-isolation`，否则 `process_isolation` 模块不导出。
-vst3-host = { version = "0.9", features = ["process-isolation"] }
+vst3-host = { version = "0.11", features = ["process-isolation"] }
 serde_json = "1"
 
 # helper 在 macOS 上要给插件编辑器一个原生事件泵（见上游文件的 `mod macos`）。

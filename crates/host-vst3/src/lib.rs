@@ -25,7 +25,9 @@ pub use dispatch::{
 pub use editor::{EditorHandle, PluginEditorWindow};
 pub use error::HostError;
 pub use native_window::NativeWindow;
-pub use plugin_thread::{is_wedged, post_service, run_on, EDITOR_TIMEOUT, LOAD_TIMEOUT};
+pub use plugin_thread::{
+    is_wedged, post_service, run_on, EDITOR_OPEN_TIMEOUT, EDITOR_TIMEOUT, LOAD_TIMEOUT,
+};
 pub use scan::{
     ensure_vst3_probe, inspect_catalog_plugin, load_catalog_plugin, load_catalog_plugin_on_host,
     load_catalog_plugin_with_editor, load_catalog_plugin_with_editor_mode, scan, scan_catalog,

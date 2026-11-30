@@ -41,13 +41,20 @@ use crate::error::HostError;
 ///
 /// 采样器类插件冷启动要几秒（大音色库甚至十几秒），所以给得比较宽；超过这个时间基本可以断定
 /// 它卡在模态框 / 死锁上——宿主此时必须放手，否则整条音频重建都跟着停住。
-pub const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
+pub const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 开 / 关一次界面最多等多久。
 ///
 /// 正常插件开界面是几十毫秒；要一秒以上基本就是卡在模态框 / 消息线程上了。
 /// 不能给太长：界面里点「打开界面」是同步等结果的，用户不该为此干站十秒。
 pub const EDITOR_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// **第一次**打开一个还没开过的界面最多等多久。
+///
+/// 采样器类插件的界面是现场建资源的：Kontakt 8 实测要 6~10 秒（冷盘更久）。用 6 秒那种
+/// 「关窗 / 抬窗」的量级去等，会被判超时并把模块标成「卡住」，之后每次点都直接失败——
+/// 用户看到的就是「打开界面没反应，然后整个应用像卡死」。
+pub const EDITOR_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 读一次插件内部状态（重建播放器前的抢救）最多等多久。
 pub const STATE_TIMEOUT: Duration = Duration::from_secs(5);

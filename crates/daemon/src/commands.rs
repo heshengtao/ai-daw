@@ -4619,9 +4619,28 @@ fn open_slot_editor(
 ) -> Result<(), String> {
     let key = (track, slot);
     if state.open_editors.lock().unwrap().contains(&key) {
-        // 已经开着：把它带到最前面，而不是无动作——否则用户点「打开界面」毫无反应。
-        focus_plugin_window(&app, state, track, slot);
-        return Ok(());
+        // 槽位上开着的界面必须是**当前这个**插件的：换过乐器 / 效果器之后（例如 RdPiano
+        // 换成 Kontakt 8），旧窗还挂在同一个 key 上，直接聚焦就会「显示上一个插件的界面」，
+        // 而且旧窗的窗口句柄属于已经卸载的模块，抬一次就可能把界面线程卡住。
+        let same_plugin = state
+            .editor_plugins
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|id| *id == plugin_id);
+        if same_plugin {
+            // 还是同一个插件：把它带到最前面，而不是无动作——否则用户点「打开界面」毫无反应。
+            focus_plugin_window(&app, state, track, slot);
+            return Ok(());
+        }
+        crate::logging::info(format!("槽位换了插件，先收掉旧界面：轨 {track} 槽 {slot:?}"));
+        if let Err(error) = close_slot_window(&app, key) {
+            crate::logging::info(format!("收旧界面失败（继续开新的）：{error}"));
+            // 兜底：旧窗收不掉也要把跟踪状态清干净，否则这次打开会被旧记录一直挡住。
+            state.open_editors.lock().unwrap().remove(&key);
+            state.editor_plugins.lock().unwrap().remove(&key);
+            state.editor_windows.lock().unwrap().remove(&key);
+        }
     }
     let editor = state
         .editor_slot(track, slot)
@@ -4680,7 +4699,7 @@ fn open_slot_editor(
                 with_editor_windows(|windows| {
                     windows.insert(key, window);
                 });
-                let state = app_for_work.state::<AppState>();
+                let state = app_for_work.state::<Arc<AppState>>();
                 state.open_editors.lock().unwrap().insert(key);
                 state.editor_plugins.lock().unwrap().insert(key, plugin_id);
                 // 记下这扇窗的原生句柄：「已经开着」时靠它把窗口抬到最前。
@@ -4705,8 +4724,12 @@ fn open_slot_editor(
     };
 
     let opened: Result<Result<(), String>, String> = match &module {
-        Some(module) => ai_daw_host_vst3::run_on(module, ai_daw_host_vst3::EDITOR_TIMEOUT, work)
-            .map_err(|error| error.to_string()),
+        // 首次开界面用更长的超时：采样器（Kontakt 8）现场建界面要 6~10 秒，
+        // 6 秒会被误判成「卡住」，之后每次点都直接失败。
+        Some(module) => {
+            ai_daw_host_vst3::run_on(module, ai_daw_host_vst3::EDITOR_OPEN_TIMEOUT, work)
+                .map_err(|error| error.to_string())
+        }
         None => on_ui_thread(work),
     };
     match &opened {
@@ -4784,7 +4807,7 @@ fn close_slot_window(app: &crate::tauri_api::AppHandle, key: (u64, PluginSlot)) 
         if let Some(window) = window {
             window.close();
         }
-        let state = app_for_work.state::<AppState>();
+        let state = app_for_work.state::<Arc<AppState>>();
         state.open_editors.lock().unwrap().remove(&key);
         state.editor_plugins.lock().unwrap().remove(&key);
         state.editor_windows.lock().unwrap().remove(&key);

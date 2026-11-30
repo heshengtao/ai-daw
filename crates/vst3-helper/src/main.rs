@@ -646,6 +646,11 @@ fn handle(
         HostCommand::Shutdown => HostResponse::Success {
             message: "shutting down".to_string(),
         },
+        // 0.11 新增的命令（SysEx / 实时 MIDI 学习 / keyswitch / 控制器映射查询）：宿主目前
+        // 不给隔离插件发这些（隔离路径只用于离线渲染），所以明确报「没实现」而不是 panic。
+        other => HostResponse::Error {
+            message: format!("helper does not implement {other:?}"),
+        },
     }
 }
 
