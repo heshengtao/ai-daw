@@ -25,8 +25,10 @@
 //! `bin-macos-arm64-metal.tar.gz`（Metal）；Linux x64 用 `tar.gz`（CPU / Vulkan / CUDA 12）。
 //! 归档的 `format` 决定 zip 还是 tar.gz；`packs()` 对不支持的平台返回空表。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 /// 一个下载源。
 #[derive(Debug, Clone, Copy)]
@@ -140,233 +142,236 @@ impl EnginePack {
 
 /// 全部归档：每个后端一份（CUDA 另加一份运行时；macOS 两种架构各一份）。
 ///
-/// 哈希全部取自 GitHub release 的 `digest`（发布页 `sha256:` 那一列），已在本地实测
-/// 整包一致（2026-10-31）。源是**国内外双源**：国际走 GitHub Releases，国内走魔搭
+/// 哈希全部取自 GitHub release 的 `digest`（发布页 `sha256:` 那一列），与本地实测的整包
+/// 一致（v0.9.6，2026-11-27）。源是**国内外双源**：国际走 GitHub Releases，国内走魔搭
 /// `ailm32442/audiocpp-assets`（同一份字节；该仓库的 `Sha256` 与这里逐包一致）。
+///
+/// 换版本 = 同时改 `file` / `bytes` / `sha256` 与两条 `url`，不要只改一半：`resolve/<版本>`
+/// 是发布页上的固定文件，但魔搭侧的路径跟着文件名走，漏一处就是「下到 100% 再 404」。
 pub const ARCHIVES: &[EngineArchive] = &[
     EngineArchive {
-        file: "audio-v0.9.3-bin-windows-x64-cpu-portable.zip",
-        bytes: 30_409_504,
-        sha256: "f5fa4662b7ec323dbe31d37e224e46159b064836a9005da384551a5248771eeb",
+        file: "audio-v0.9.6-bin-windows-x64-cpu-portable.zip",
+        bytes: 35_202_438,
+        sha256: "5d2e7fe24dbec0f8267db00ab2c6ccdd24799d916cb7beef3168eb66a53a4077",
         format: EngineFormat::Zip,
         sources: &[
             EngineSource {
                 region: "intl",
-                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-windows-x64-cpu-portable.zip",
+                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-windows-x64-cpu-portable.zip",
             },
             EngineSource {
                 region: "cn",
-                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.3-bin-windows-x64-cpu-portable.zip",
+                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.6-bin-windows-x64-cpu-portable.zip",
             },
         ],
     },
     EngineArchive {
-        file: "audio-v0.9.3-bin-windows-x64-vulkan-portable.zip",
-        bytes: 82_088_153,
-        sha256: "51f8d8ce6cc7789bc9dc3d15f35e05f143aaf2ce1cbecc525a4104bcdde82a42",
+        file: "audio-v0.9.6-bin-windows-x64-vulkan-portable.zip",
+        bytes: 87_016_182,
+        sha256: "8cfbd5a3a3c655dbb752972e548424d761cbd598ad7ea0903b77dbba0f202c3e",
         format: EngineFormat::Zip,
         sources: &[
             EngineSource {
                 region: "intl",
-                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-windows-x64-vulkan-portable.zip",
+                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-windows-x64-vulkan-portable.zip",
             },
             EngineSource {
                 region: "cn",
-                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.3-bin-windows-x64-vulkan-portable.zip",
+                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.6-bin-windows-x64-vulkan-portable.zip",
             },
         ],
     },
     EngineArchive {
-        file: "audio-v0.9.3-bin-windows-x64-cuda12.4.zip",
-        bytes: 465_913_709,
-        sha256: "976b1fe4329407be45b272fc656d91006f081d22706f453f8879bc69dbb4a9b3",
+        file: "audio-v0.9.6-bin-windows-x64-cuda12.4.zip",
+        bytes: 471_249_296,
+        sha256: "ff7783e29b02e9006fa4304b9cdeffa030cd5a184998090f769f0a1d221b2698",
         format: EngineFormat::Zip,
         sources: &[
             EngineSource {
                 region: "intl",
-                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-windows-x64-cuda12.4.zip",
+                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-windows-x64-cuda12.4.zip",
             },
             EngineSource {
                 region: "cn",
-                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.3-bin-windows-x64-cuda12.4.zip",
+                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.6-bin-windows-x64-cuda12.4.zip",
             },
         ],
     },
     EngineArchive {
-        file: "audio-v0.9.3-cudart-windows-x64-cuda12.4.zip",
+        file: "audio-v0.9.6-cudart-windows-x64-cuda12.4.zip",
         bytes: 607_273_675,
-        sha256: "866a2bc12c4d887eb3b1b62f82f7a8fdd93391cb77ea02b63b0f360cfb3bb4d8",
+        sha256: "283fbf6927021b8e73cd22e6c3c300c2d12adb66361bc1d392401e1ca2759297",
         format: EngineFormat::Zip,
         sources: &[
             EngineSource {
                 region: "intl",
-                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-cudart-windows-x64-cuda12.4.zip",
+                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-cudart-windows-x64-cuda12.4.zip",
             },
             EngineSource {
                 region: "cn",
-                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.3-cudart-windows-x64-cuda12.4.zip",
+                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.6-cudart-windows-x64-cuda12.4.zip",
             },
         ],
     },
     EngineArchive {
-        file: "audio-v0.9.3-bin-windows-x64-cuda13.3.zip",
-        bytes: 277_336_614,
-        sha256: "0bd3988be10c31ec078c40df2bd0d4266e660804f6d5083aeb05d1309d091e43",
+        file: "audio-v0.9.6-bin-windows-x64-cuda13.3.zip",
+        bytes: 282_519_671,
+        sha256: "05e3f7ac7753992e57caeeb223af45669a85e4cd56a539f16453cdb3e78ef494",
         format: EngineFormat::Zip,
         sources: &[
             EngineSource {
                 region: "intl",
-                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-windows-x64-cuda13.3.zip",
+                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-windows-x64-cuda13.3.zip",
             },
             EngineSource {
                 region: "cn",
-                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.3-bin-windows-x64-cuda13.3.zip",
+                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.6-bin-windows-x64-cuda13.3.zip",
             },
         ],
     },
     EngineArchive {
-        file: "audio-v0.9.3-cudart-windows-x64-cuda13.3.zip",
+        file: "audio-v0.9.6-cudart-windows-x64-cuda13.3.zip",
         bytes: 575_457_454,
-        sha256: "839eb20f684a8aab64895b1e466b32ce9b29dfc19dc1ce15b2ef35218512ac0a",
+        sha256: "79cb17e005b0f614b2938dc3294c98e80ee9aafd696492ccefb0247faef4aac2",
         format: EngineFormat::Zip,
         sources: &[
             EngineSource {
                 region: "intl",
-                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-cudart-windows-x64-cuda13.3.zip",
+                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-cudart-windows-x64-cuda13.3.zip",
             },
             EngineSource {
                 region: "cn",
-                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.3-cudart-windows-x64-cuda13.3.zip",
+                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.6-cudart-windows-x64-cuda13.3.zip",
             },
         ],
     },
     EngineArchive {
-        file: "audio-v0.9.3-bin-macos-arm64-metal.tar.gz",
-        bytes: 34_847_832,
-        sha256: "70a84c2b61ce5ef99547a12affab9b0d40daf08666baf7da4f940d5c7b722819",
+        file: "audio-v0.9.6-bin-macos-arm64-metal.tar.gz",
+        bytes: 40_423_741,
+        sha256: "11848bf10d1142f18ec852051ff8dcd90c12b65b95e6f902b487bae565e3dfe0",
         format: EngineFormat::TarGz,
         sources: &[
             EngineSource {
                 region: "intl",
-                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-macos-arm64-metal.tar.gz",
+                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-macos-arm64-metal.tar.gz",
             },
             EngineSource {
                 region: "cn",
-                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.3-bin-macos-arm64-metal.tar.gz",
+                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.6-bin-macos-arm64-metal.tar.gz",
             },
         ],
     },
     EngineArchive {
-        file: "audio-v0.9.3-bin-ubuntu-x64-cpu-portable.tar.gz",
-        bytes: 63_289_061,
-        sha256: "02156f7a7bd9924902cec26be35087d3806c7e348be344b1ec28cac0c1af3929",
+        file: "audio-v0.9.6-bin-ubuntu-x64-cpu-portable.tar.gz",
+        bytes: 75_883_690,
+        sha256: "7e447eb6b6c5dffbde9c972c11ff6f4b70442d2301ada2e10e1d9c5ec9c8ac8c",
         format: EngineFormat::TarGz,
         sources: &[
             EngineSource {
                 region: "intl",
-                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-ubuntu-x64-cpu-portable.tar.gz",
+                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-ubuntu-x64-cpu-portable.tar.gz",
             },
             EngineSource {
                 region: "cn",
-                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.3-bin-ubuntu-x64-cpu-portable.tar.gz",
+                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.6-bin-ubuntu-x64-cpu-portable.tar.gz",
             },
         ],
     },
     EngineArchive {
-        file: "audio-v0.9.3-bin-ubuntu-x64-vulkan-portable.tar.gz",
-        bytes: 77_051_422,
-        sha256: "10ac6b5cb72bc9266e5a600407dbcc2a3eaf87139a3e01c064bf3035d11f81b8",
+        file: "audio-v0.9.6-bin-ubuntu-x64-vulkan-portable.tar.gz",
+        bytes: 93_520_711,
+        sha256: "9effac5d30a24b86a5de9a9ec37a5b2db77695590cb96ae5e6a580f5588be361",
         format: EngineFormat::TarGz,
         sources: &[
             EngineSource {
                 region: "intl",
-                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-ubuntu-x64-vulkan-portable.tar.gz",
+                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-ubuntu-x64-vulkan-portable.tar.gz",
             },
             EngineSource {
                 region: "cn",
-                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.3-bin-ubuntu-x64-vulkan-portable.tar.gz",
+                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.6-bin-ubuntu-x64-vulkan-portable.tar.gz",
             },
         ],
     },
     EngineArchive {
-        file: "audio-v0.9.3-bin-ubuntu-x64-cuda12.8-colab.tar.gz",
-        bytes: 228_182_886,
-        sha256: "5be3e8d515fb244387de87958668ebb729d9442de6a53df12e4c718ea918419d",
+        file: "audio-v0.9.6-bin-ubuntu-x64-cuda12.8-colab.tar.gz",
+        bytes: 232_585_375,
+        sha256: "0cd6629b4e328a21bcf4a2359fe7ed615e1dc562073d01c8723c45cb7b724ffe",
         format: EngineFormat::TarGz,
         sources: &[
             EngineSource {
                 region: "intl",
-                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-ubuntu-x64-cuda12.8-colab.tar.gz",
+                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-ubuntu-x64-cuda12.8-colab.tar.gz",
             },
             EngineSource {
                 region: "cn",
-                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.3-bin-ubuntu-x64-cuda12.8-colab.tar.gz",
+                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.6-bin-ubuntu-x64-cuda12.8-colab.tar.gz",
             },
         ],
     },
     EngineArchive {
-        file: "audio-v0.9.3-cudart-ubuntu-x64-cuda12.8.tar.gz",
-        bytes: 787_020_239,
-        sha256: "2fcbaff8078b9eaed47a4a8e879c10dcf1f12fd31f2d52b29214fc9d45cfa198",
+        file: "audio-v0.9.6-cudart-ubuntu-x64-cuda12.8.tar.gz",
+        bytes: 787_013_494,
+        sha256: "5a1ce16249114ef8d15ba3871fe5c7e1935354f21577e8a01de1a2286c026320",
         format: EngineFormat::TarGz,
         sources: &[
             EngineSource {
                 region: "intl",
-                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-cudart-ubuntu-x64-cuda12.8.tar.gz",
+                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-cudart-ubuntu-x64-cuda12.8.tar.gz",
             },
             EngineSource {
                 region: "cn",
-                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.3-cudart-ubuntu-x64-cuda12.8.tar.gz",
+                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.6-cudart-ubuntu-x64-cuda12.8.tar.gz",
             },
         ],
     },
     // Intel Mac：官方有 x64 的 Metal 包，只是以前没接进清单。
     EngineArchive {
-        file: "audio-v0.9.3-bin-macos-x64-metal.tar.gz",
-        bytes: 36_812_821,
-        sha256: "81238e3957bbf840d15094c34262fa93609caa0233c3dccc1e0f64fb47f5e51b",
+        file: "audio-v0.9.6-bin-macos-x64-metal.tar.gz",
+        bytes: 43_083_262,
+        sha256: "a3e082a554a0e2752aabb610dcd30971a4bd1145d5db1e6e41b9f03e26f58c82",
         format: EngineFormat::TarGz,
         sources: &[
             EngineSource {
                 region: "intl",
-                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-macos-x64-metal.tar.gz",
+                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-macos-x64-metal.tar.gz",
             },
             EngineSource {
                 region: "cn",
-                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.3-bin-macos-x64-metal.tar.gz",
+                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.6-bin-macos-x64-metal.tar.gz",
             },
         ],
     },
     // ROCm 是上游的 test 构建：包内自带 HIP 运行库（Windows 侧是 amdhip64_7 / amd_comgr）。
     EngineArchive {
-        file: "audio-v0.9.3-bin-windows-x64-rocm10.0.0-test.zip",
-        bytes: 281_830_660,
-        sha256: "ca07ba49b7e63d9fc37eb911b451fc3d97956f09441cb08cac3ad6b16f7627df",
+        file: "audio-v0.9.6-bin-windows-x64-rocm10.0.0-test.zip",
+        bytes: 288_330_761,
+        sha256: "0575258ef29e6e5720755eb19a990357cf93b724e745e0e8eea3d5809297e3ac",
         format: EngineFormat::Zip,
         sources: &[
             EngineSource {
                 region: "intl",
-                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-windows-x64-rocm10.0.0-test.zip",
+                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-windows-x64-rocm10.0.0-test.zip",
             },
             EngineSource {
                 region: "cn",
-                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.3-bin-windows-x64-rocm10.0.0-test.zip",
+                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.6-bin-windows-x64-rocm10.0.0-test.zip",
             },
         ],
     },
     EngineArchive {
-        file: "audio-v0.9.3-bin-ubuntu-x64-rocm10.0.0-test.tar.gz",
-        bytes: 698_655_206,
-        sha256: "4d0688267b2b8c421238994031c720d52316cacc24150ea613ee6bb2e5b13dfc",
+        file: "audio-v0.9.6-bin-ubuntu-x64-rocm10.0.0-test.tar.gz",
+        bytes: 707_529_773,
+        sha256: "0843c205f7d32701d156e48d597cf89e546738abebd9d183591507db36f19467",
         format: EngineFormat::TarGz,
         sources: &[
             EngineSource {
                 region: "intl",
-                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-ubuntu-x64-rocm10.0.0-test.tar.gz",
+                url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-ubuntu-x64-rocm10.0.0-test.tar.gz",
             },
             EngineSource {
                 region: "cn",
-                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.3-bin-ubuntu-x64-rocm10.0.0-test.tar.gz",
+                url: "https://modelscope.cn/models/ailm32442/audiocpp-assets/resolve/master/audio-v0.9.6-bin-ubuntu-x64-rocm10.0.0-test.tar.gz",
             },
         ],
     },
@@ -384,7 +389,7 @@ pub fn archive(file: &str) -> Option<&'static EngineArchive> {
 /// 公用的那几个文件说明：服务端程序 + 模型规格（当前只带 YuE2 的 `yue2.json`），**每个后端都带一份**。
 
 const CUDA12_BIN: EnginePart = EnginePart {
-    archive: "audio-v0.9.3-bin-windows-x64-cuda12.4.zip",
+    archive: "audio-v0.9.6-bin-windows-x64-cuda12.4.zip",
     files: &[
         fi("audiocpp_server.exe", "audiocpp_server.exe"),
         fi("model_specs/yue2.json", "model_specs/yue2.json"),
@@ -412,7 +417,7 @@ const CUDA12_BIN: EnginePart = EnginePart {
 };
 
 const CUDA13_BIN: EnginePart = EnginePart {
-    archive: "audio-v0.9.3-bin-windows-x64-cuda13.3.zip",
+    archive: "audio-v0.9.6-bin-windows-x64-cuda13.3.zip",
     files: &[
         fi("audiocpp_server.exe", "audiocpp_server.exe"),
         fi("model_specs/yue2.json", "model_specs/yue2.json"),
@@ -440,7 +445,7 @@ const CUDA13_BIN: EnginePart = EnginePart {
 };
 
 const CUDA12_RUNTIME: EnginePart = EnginePart {
-    archive: "audio-v0.9.3-cudart-windows-x64-cuda12.4.zip",
+    archive: "audio-v0.9.6-cudart-windows-x64-cuda12.4.zip",
     files: &[
         fi("cudart64_12.dll", "cudart64_12.dll"),
         fi("cublas64_12.dll", "cublas64_12.dll"),
@@ -450,7 +455,7 @@ const CUDA12_RUNTIME: EnginePart = EnginePart {
 };
 
 const CUDA13_RUNTIME: EnginePart = EnginePart {
-    archive: "audio-v0.9.3-cudart-windows-x64-cuda13.3.zip",
+    archive: "audio-v0.9.6-cudart-windows-x64-cuda13.3.zip",
     files: &[
         fi("cudart64_13.dll", "cudart64_13.dll"),
         fi("cublas64_13.dll", "cublas64_13.dll"),
@@ -471,7 +476,7 @@ const WINDOWS_CPU: EnginePack = EnginePack {
     device: "cpu",
     core: true,
     parts: &[EnginePart {
-        archive: "audio-v0.9.3-bin-windows-x64-cpu-portable.zip",
+        archive: "audio-v0.9.6-bin-windows-x64-cpu-portable.zip",
         files: &[
             fi("audiocpp_server.exe", "audiocpp_server.exe"),
             fi("model_specs/yue2.json", "model_specs/yue2.json"),
@@ -495,7 +500,7 @@ const WINDOWS_VULKAN: EnginePack = EnginePack {
     device: "vulkan",
     core: false,
     parts: &[EnginePart {
-        archive: "audio-v0.9.3-bin-windows-x64-vulkan-portable.zip",
+        archive: "audio-v0.9.6-bin-windows-x64-vulkan-portable.zip",
         files: &[
             fi("audiocpp_server.exe", "audiocpp_server.exe"),
             fi("model_specs/yue2.json", "model_specs/yue2.json"),
@@ -545,7 +550,7 @@ const WINDOWS_ROCM: EnginePack = EnginePack {
     device: "rocm",
     core: false,
     parts: &[EnginePart {
-        archive: "audio-v0.9.3-bin-windows-x64-rocm10.0.0-test.zip",
+        archive: "audio-v0.9.6-bin-windows-x64-rocm10.0.0-test.zip",
         files: &[
             fi("audiocpp_server.exe", "audiocpp_server.exe"),
             fi("model_specs/yue2.json", "model_specs/yue2.json"),
@@ -657,7 +662,7 @@ const MACOS_METAL: EnginePack = EnginePack {
     device: "metal",
     core: true,
     parts: &[EnginePart {
-        archive: "audio-v0.9.3-bin-macos-arm64-metal.tar.gz",
+        archive: "audio-v0.9.6-bin-macos-arm64-metal.tar.gz",
         files: MACOS_ARM64_FILES,
     }],
 };
@@ -669,7 +674,7 @@ const LINUX_CPU: EnginePack = EnginePack {
     device: "cpu",
     core: true,
     parts: &[EnginePart {
-        archive: "audio-v0.9.3-bin-ubuntu-x64-cpu-portable.tar.gz",
+        archive: "audio-v0.9.6-bin-ubuntu-x64-cpu-portable.tar.gz",
         files: LINUX_CPU_FILES,
     }],
 };
@@ -681,7 +686,7 @@ const LINUX_VULKAN: EnginePack = EnginePack {
     device: "vulkan",
     core: false,
     parts: &[EnginePart {
-        archive: "audio-v0.9.3-bin-ubuntu-x64-vulkan-portable.tar.gz",
+        archive: "audio-v0.9.6-bin-ubuntu-x64-vulkan-portable.tar.gz",
         files: LINUX_VULKAN_FILES,
     }],
 };
@@ -694,11 +699,11 @@ const LINUX_CUDA12: EnginePack = EnginePack {
     core: false,
     parts: &[
         EnginePart {
-            archive: "audio-v0.9.3-bin-ubuntu-x64-cuda12.8-colab.tar.gz",
+            archive: "audio-v0.9.6-bin-ubuntu-x64-cuda12.8-colab.tar.gz",
             files: LINUX_CUDA12_BIN_FILES,
         },
         EnginePart {
-            archive: "audio-v0.9.3-cudart-ubuntu-x64-cuda12.8.tar.gz",
+            archive: "audio-v0.9.6-cudart-ubuntu-x64-cuda12.8.tar.gz",
             files: LINUX_CUDA12_LIB_FILES,
         },
     ],
@@ -714,7 +719,7 @@ const MACOS_X64_METAL: EnginePack = EnginePack {
     device: "metal",
     core: true,
     parts: &[EnginePart {
-        archive: "audio-v0.9.3-bin-macos-x64-metal.tar.gz",
+        archive: "audio-v0.9.6-bin-macos-x64-metal.tar.gz",
         files: MACOS_ARM64_FILES,
     }],
 };
@@ -728,7 +733,7 @@ const LINUX_ROCM: EnginePack = EnginePack {
     device: "rocm",
     core: false,
     parts: &[EnginePart {
-        archive: "audio-v0.9.3-bin-ubuntu-x64-rocm10.0.0-test.tar.gz",
+        archive: "audio-v0.9.6-bin-ubuntu-x64-rocm10.0.0-test.tar.gz",
         files: &[
             fi("audiocpp_server", "audiocpp_server"),
             fi("model_specs/yue2.json", "model_specs/yue2.json"),
@@ -801,9 +806,117 @@ pub fn executable(pack: &EnginePack) -> PathBuf {
     dir_of(pack).join(name)
 }
 
+/// 本仓库钉的 audio.cpp 发布版本。
+///
+/// 归档文件名里都带它（`audio-v0.9.6-…`），但装好的目录里只有 `audiocpp_server.exe`
+/// 与几个 dll，文件名不带版本。所以：安装完成时写一个 `VERSION` 标记文件；对**老安装**
+/// （没有标记）不硬判「未安装」——那样用户每换一次版本都要重下几百 MB，而磁盘上那份
+/// 其实能跑旧家族。版本对不对交给 [`adopt_version`] 探测二进制自愈、由调用方按家族要求。
+pub const VERSION: &str = "v0.9.6";
+
+/// 版本标记文件名（后端目录下）。
+const VERSION_MARKER: &str = "VERSION";
+
+/// 某个后端目录里的版本标记路径。
+pub fn version_marker(pack: &EnginePack) -> PathBuf {
+    dir_of(pack).join(VERSION_MARKER)
+}
+
+/// 把版本标记写进后端目录（安装完成后调用）。
+pub fn write_version(pack: &EnginePack) -> Result<(), String> {
+    std::fs::write(version_marker(pack), VERSION)
+        .map_err(|e| format!("写版本标记失败：{e}"))
+}
+
 /// 一份后端是否就位（**清单里每个文件都在**）。
+///
+/// 只看文件、不看版本标记：老安装不该被当成「没装」而逼着重下。需要新引擎的家族
+/// 在启动前用 [`adopt_version`] / [`marked_version`] 单独校验。
 pub fn installed(pack: &EnginePack) -> bool {
     pack.missing().is_empty()
+}
+
+/// 版本标记里记的版本；没有标记（老安装 / 手动拷贝）返回 `None`。
+pub fn marked_version(pack: &EnginePack) -> Option<String> {
+    std::fs::read_to_string(version_marker(pack))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
+/// 版本标记是否等于 [`VERSION`]。
+pub fn current_version(pack: &EnginePack) -> bool {
+    marked_version(pack).as_deref() == Some(VERSION)
+}
+
+/// 装好了、但版本不是 [`VERSION`]（例如 v0.9.3 装的 CPU 包）。
+///
+/// 与「没装」分开：界面据此给「更新引擎」而不是「下载引擎」，也不会把用户已有的一份
+/// 说成不存在。版本靠 [`adopt_version`] 判断（0.9.6 丢标记的安装会自愈成 false）。
+pub fn needs_update(pack: &EnginePack) -> bool {
+    installed(pack)
+        && adopt_version(pack)
+            .map(|version| version != VERSION)
+            .unwrap_or(false)
+}
+
+/// 把 `audiocpp_server --version` 的输出解析成 `v0.9.6` 这种版本号。
+///
+/// 输出形如：
+/// ```text
+/// audio.cpp 0.9.6
+/// git: 04a37f2e 2026-11-21
+/// ```
+/// 第一行是唯一的版本来源；解析不出来就返回 `None`（调用方按「未知」处理）。
+fn parse_version(output: &str) -> Option<String> {
+    let first = output.lines().next()?.trim();
+    let number = first.split_whitespace().last()?;
+    if number.is_empty() || !number.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("v{number}"))
+}
+
+/// 二进制自己的版本（`--version` 探测，按目录缓存：探测要起一次进程，别每次状态刷新都跑）。
+pub fn binary_version(pack: &EnginePack) -> Option<String> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = dir_of(pack);
+    if let Some(hit) = cache.lock().unwrap().get(&key) {
+        return hit.clone();
+    }
+    let exe = executable(pack);
+    let probed = if exe.is_file() {
+        Command::new(&exe)
+            .current_dir(&key)
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|out| {
+                let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                parse_version(&text)
+            })
+    } else {
+        None
+    };
+    cache.lock().unwrap().insert(key, probed.clone());
+    probed
+}
+
+/// 这个后端实际能跑的版本：标记优先，没有标记就探测二进制，**对得上就补写标记**自愈。
+///
+/// 返回 `Some("v0.9.3")` 表示「装的是旧版」——调用方据此决定能不能跑新家族；
+/// 返回 `None` 表示版本不明（文件缺 / 探测失败）。
+pub fn adopt_version(pack: &EnginePack) -> Option<String> {
+    if let Some(marked) = marked_version(pack) {
+        return Some(marked);
+    }
+    let probed = binary_version(pack)?;
+    if probed == VERSION {
+        // 自愈：0.9.6 的安装丢了标记文件（或从旧目录继承），补上，别让用户重下几百 MB。
+        let _ = write_version(pack);
+    }
+    Some(probed)
 }
 
 /// SheetSage2 的模型规格（**编译期内嵌**）。
@@ -849,6 +962,36 @@ pub fn ensure_asr_spec(pack: &EnginePack, family: &str) -> Result<PathBuf, Strin
 pub fn ready() -> bool {
     host_packs().iter().any(installed)
 }
+
+/// 音乐生成各家族的模型规格（**编译期内嵌**）。
+///
+/// 与 SheetSage2 / ASR 同一套理由：发布包的 `model_specs/` 只在安装时解出 `yue2.json`，
+/// 老安装更没有新家族的规格。跑之前按需写进去，装好的判定不受它影响。
+///
+/// 只放「本仓库会用到」的家族；`ace_step` / `yue2` 的规格由安装包自带（老安装也有），
+/// 不重复内嵌。规格内容取自 audio.cpp v0.9.6 的发布包，别手改——它是引擎侧的契约。
+pub const MUSIC_SPECS: &[(&str, &str)] = &[
+    ("heartmula", include_str!("model_specs/heartmula.json")),
+    ("minimax_music3", include_str!("model_specs/minimax_music3.json")),
+    ("stable_audio", include_str!("model_specs/stable_audio.json")),
+    (
+        "magenta_realtime_2",
+        include_str!("model_specs/magenta_realtime_2.json"),
+    ),
+    ("mulacover", include_str!("model_specs/mulacover.json")),
+];
+
+/// 确保后端目录里有这个家族的规格文件（**每次都刷新**：规格跟着引擎版本走）。
+pub fn ensure_music_spec(pack: &EnginePack, family: &str) -> Result<PathBuf, String> {
+    let Some((_, body)) = MUSIC_SPECS.iter().find(|(name, _)| *name == family) else {
+        return Err(format!("没有 {family} 的模型规格"));
+    };
+    let dir = dir_of(pack).join("model_specs");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建 model_specs 失败：{e}"))?;
+    let path = dir.join(format!("{family}.json"));
+    std::fs::write(&path, body).map_err(|e| format!("写 {family}.json 失败：{e}"))?;
+    Ok(path)
+}
 /// 已经装好的 GPU 后端，按优先级排好（CUDA 13 / Metal → CUDA 12 → Vulkan）。
 ///
 /// 只是「装了哪些」，选哪个由上层结合显卡决定（见 `src-tauri/src/yue.rs`）。
@@ -872,6 +1015,11 @@ pub fn remove(pack: &EnginePack) -> Result<(), String> {
         if path.exists() {
             std::fs::remove_file(&path).map_err(|e| format!("删 {} 失败：{e}", path.display()))?;
         }
+    }
+    // 版本标记也要清：留着它，下次 `installed` 会因为文件缺失而判否，但标记成了孤儿。
+    let marker = version_marker(pack);
+    if marker.is_file() {
+        let _ = std::fs::remove_file(&marker);
     }
     // 子目录（`model_specs/`）空了就收掉；目录空了再收一层。
     for sub in ["model_specs"] {
@@ -969,6 +1117,37 @@ mod tests {
         }
     }
 
+    /// `--version` 的第一行是版本来源；解析不出那就是「未知」，别瞎猜。
+    #[test]
+    fn version_is_read_from_the_first_line() {
+        assert_eq!(parse_version("audio.cpp 0.9.6\ngit: 04a37f2e\n"), Some("v0.9.6".into()));
+        assert_eq!(parse_version("audio.cpp 0.9.3"), Some("v0.9.3".into()));
+        assert_eq!(parse_version(""), None);
+        assert_eq!(parse_version("something went wrong"), None);
+    }
+
+    /// 归档名 / 下载地址必须与 [`VERSION`] 同步：换版本时只改一半（比如升了 URL 忘了
+    /// `VERSION`）会让安装标记与真实二进制对不上，比不升级更难排查。
+    #[test]
+    fn every_archive_carries_the_pinned_version() {
+        for archive in ARCHIVES {
+            assert!(
+                archive.file.contains(VERSION),
+                "{} 不带版本 {}",
+                archive.file,
+                VERSION
+            );
+            for source in archive.sources {
+                assert!(
+                    source.url.contains(VERSION),
+                    "{} 的下载源没跟着版本走：{}",
+                    archive.file,
+                    source.url
+                );
+            }
+        }
+    }
+
     #[test]
     fn sizes_and_hashes_are_pinned() {
         for archive in ARCHIVES {
@@ -981,13 +1160,13 @@ mod tests {
             assert!(archive.bytes > 1_000_000, "{} 太小了吧", archive.file);
             assert!(!archive.sources.is_empty());
         }
-        // CPU 是唯一「什么卡都能跑」的兜底，必须标 core（Windows 那份是 30 MB）。
+        // CPU 是唯一「什么卡都能跑」的兜底，必须标 core（Windows 那份是 35 MB）。
         let cpu = packs("windows", "x86_64")
             .iter()
             .find(|pack| pack.id == "audiocpp-cpu")
             .expect("缺 Windows CPU 包");
         assert!(cpu.core);
-        assert_eq!(cpu.bytes(), 30_409_504);
+        assert_eq!(cpu.bytes(), 35_202_438);
     }
 
     /// 六个归档都必须国内外双源：国际 GitHub Releases、国内魔搭

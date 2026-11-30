@@ -34,7 +34,7 @@ struct FeatureSpec {
 const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         key: "compose",
-        title: "AI 写歌（YuE2 / ACE-Step）",
+        title: "AI 写歌（YuE2 / ACE-Step / HeartMuLa / MiniMax Music 3 / Stable Audio / Magenta / MuLaCover）",
         model_feature: Some("compose"),
         runtime_group: Some("audiocpp"),
         dsp_fallback: false,
@@ -61,7 +61,7 @@ const FEATURES: &[FeatureSpec] = &[
     },
     FeatureSpec {
         key: "sing",
-        title: "歌声合成（SoulX-Singer）",
+        title: "歌声合成",
         model_feature: Some("sing"),
         runtime_group: None,
         dsp_fallback: false,

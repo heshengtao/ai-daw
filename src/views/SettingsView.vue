@@ -1390,7 +1390,6 @@ onUnmounted(() => {
                     :model-value="i18n.locale.value"
                     :options="localeOptions"
                     :label="i18n.t('settings.language.label')"
-                    searchable
                     class="locale-select"
                     @update:model-value="onLocalePick"
                   />

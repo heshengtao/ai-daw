@@ -39,16 +39,24 @@ const switching = ref(false);
 const restartOpen = ref(false);
 const restartName = ref("");
 
-/** 确认框正文：知道体积就报体积。 */
+/** 确认框正文：知道体积就报体积；旧版本走「更新」的文案。 */
 const pendingBody = computed(() => {
   const item = pending.value;
   if (!item) return "";
   const name = labelFor(item);
   const size = humanSize(item.bytes);
+  if (item.needs_update) {
+    return i18n.t("engine.updateBody", { name, version: item.version || "?" });
+  }
   return size
     ? i18n.t("engine.downloadBody", { name, size })
     : i18n.t("engine.downloadBodyUnknown", { name });
 });
+
+/** 确认框标题：更新与首次下载不是一回事。 */
+const pendingTitle = computed(() =>
+  i18n.t(pending.value?.needs_update ? "engine.updateTitle" : "engine.downloadTitle"),
+);
 
 /**
  * 只列 audio.cpp 的引擎包（ONNX Runtime / CUDA 组件由上面那套控件管）。
@@ -111,6 +119,9 @@ const statusText = computed(() => {
 const statusHint = computed(() => {
   const item = current.value;
   if (!item?.installed) return "";
+  if (item.needs_update) {
+    return i18n.t("engine.needsUpdate", { version: item.version || "?" });
+  }
   return i18n.t("engine.installedHint");
 });
 
@@ -131,8 +142,8 @@ async function pick(value: string): Promise<void> {
   if (switching.value) return;
   const item = options.value.find((o) => o.id === value);
   if (!item) return;
-  if (!item.installed) {
-    // 没装：先问一句，确认后跳去下载并自动切过去（和 ONNX Runtime 那套一致）。
+  if (!item.installed || item.needs_update) {
+    // 没装 / 装的是旧版本：先问一句，确认后跳去下载（更新）并自动切过去。
     pending.value = item;
     return;
   }
@@ -142,7 +153,7 @@ async function pick(value: string): Promise<void> {
     // 否则「刚切到 CPU 又点回 CUDA」会被旧的 selected 当成「已经选中」而吞掉。
     await runtimes.load();
     const fresh = options.value.find((o) => o.id === value) ?? item;
-    if (!fresh.installed) {
+    if (!fresh.installed || fresh.needs_update) {
       pending.value = fresh;
       return;
     }
@@ -234,7 +245,7 @@ onMounted(() => {
     <!-- 没装的后端：确认后下载，装完自动切过去 -->
     <ConfirmDialog
       :open="pending !== null"
-      :title="i18n.t('engine.downloadTitle')"
+      :title="pendingTitle"
       :message="pendingBody"
       :confirm-label="i18n.t('engine.downloadGo')"
       @confirm="download"

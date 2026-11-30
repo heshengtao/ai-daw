@@ -15,11 +15,21 @@
 | --- | --- | --- | --- |
 | `yue2`（YuE2，CC-BY-NC） | `yue2-q8-0` / `yue2-q4-0` / `yue2-bf16` | 风格 + 歌词 →（可选先写谱）→ 语义码 → 音频 | 谱面（`stop_after=abc`）、语义码续写、翻唱（按参考谱唱）、LoRA |
 | `ace_step`（ACE-Step 1.5，MIT） | `ace-step-turbo-q8` / `-bf16`（8 步蒸馏档）；`ace-step-base-bf16` / `-q8`（32–64 步质量档） | **一句描述**（`style`）+ 歌词 → 整首 | 无 |
+| `heartmula`（Apache-2.0） | `heartmula-q8-0` / `-f16` | 歌词 + 逗号分隔的 `tags` → 整首；> 3 分钟自动开分块续写 | 无（长曲靠 `infinite_mode`） |
+| `minimax_music3`（MiniMax 自有许可） | `minimax-music3-q4-0`（默认）/ `-q8-0` / `-bf16` | **caption**（`style`）+ **歌词**（必填）→ 整首 | 无 |
+| `stable_audio`（Stability 社区许可） | `stable-audio-3-small-music-*` / `-small-sfx-*` / `-medium-*` | 一句描述 → 音乐 / 音效；给 `audio` 就是 init-audio | 音效、参考音频条件 |
+| `magenta_realtime_2`（CC-BY-4.0） | `magenta-rt2-small-*` / `-base-*` | 风格提示 → 48 kHz 器乐（只读描述，不读歌词） | 无 |
+| `mulacover`（**非商业**） | `mulacover-q8-0` / `-f16` | 歌词 + `tags` + **参考音频** 或 **旋律 + 和弦 MIDI** → 翻唱 | 翻唱（两种输入路线，互斥） |
+
+只有 YuE2 有谱面 / 语义码 / 翻唱那套符号阶段；其余六家都是「描述（或歌词）+ 几个旋钮 → 一次出整首」。
+`stable_audio` / `magenta_realtime_2` / `mulacover` 吃 `audio`（服务器本地 WAV 路径），
+`mulacover` 的 MIDI 路线要 `melody_file` + `chord_file` 同时给，且与 `audio` 互斥——
+缺输入会在提交前报错，不会让引擎跑几分钟再回 400。
 
 ACE-Step 只走「描述 + 歌词 → 整首」：它不写谱，所以 `abc` / `cot` / `stop_after` /
 `semantic_prefix_file` 一律无效（发过去也不会被读）。`style` 那句话是它的提示词正文，**空着会
 直接被引擎拒绝**。**Turbo 与 Base 不是精度差，是档位差**：Turbo 蒸馏成 8 步，快但糊；要细节
-就用 Base + 32–64 步（`num_inference_steps` 会按权重档位自动夹）。两家共用同一个 audio.cpp
+就用 Base + 32–64 步（`num_inference_steps` 会按权重档位自动夹）。七家共用同一个 audio.cpp
 引擎进程，换模型就是重启引擎（几 GB 权重要重新加载）。
 
 ## YuE2 的三种输出阶段

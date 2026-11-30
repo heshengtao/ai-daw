@@ -1317,6 +1317,19 @@ export interface YueComposeArgs {
   export_semantic?: boolean;
   /** 续写：用这份语义码文件当开头。 */
   semantic_prefix_file?: string | null;
+  /**
+   * 参考音频（服务器本地 WAV 路径）。
+   *
+   * 只有三家用：Stable Audio 的 init-audio、Magenta RealTime 2 的风格参考、MuLaCover 的
+   * 参考翻唱。与 `melody_file` / `chord_file` 互斥（MuLaCover 的规矩，后端会挡）。
+   */
+  audio?: string | null;
+  /** MuLaCover 的旋律 MIDI（与 `chord_file` 成对出现）。 */
+  melody_file?: string | null;
+  /** MuLaCover 的和弦 MIDI。 */
+  chord_file?: string | null;
+  /** 风格标签（HeartMuLa / MuLaCover 的 `tags`，逗号分隔）；省略 = 用 `style`。 */
+  tags?: string | null;
   /** 谱规划的采样旋钮。 */
   abc_sampling?: YueSampling | null;
   /** 语义码的采样旋钮。 */
@@ -1587,6 +1600,10 @@ export interface RuntimeStatus {
   recommended: boolean;
   /** 本机能不能真跑（AMD 机器上的 CUDA = false）；ORT 恒为 true。 */
   usable: boolean;
+  /** audio.cpp 引擎实际能跑的版本（`v0.9.6`）；ORT 与未安装时为 null。 */
+  version?: string | null;
+  /** 引擎装好了但版本比仓库钉的旧：界面给「更新」而不是「下载」。 */
+  needs_update?: boolean;
 }
 
 /** 本机已有的一份 CUDA 版 ONNX Runtime（与后端 `runtimes::DiscoveredRuntime` 一一对应）。 */

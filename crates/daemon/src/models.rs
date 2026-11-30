@@ -335,8 +335,27 @@ pub fn model_remove(app: AppHandle, id: String) -> Result<(), String> {
         }
     }
     // 组条目清空后顺手把空目录收掉，别在 `models/` 里留一个空壳。
-    // 目录里还有别人的文件时 `remove_dir` 会失败，正好什么都不做。
+    //
+    // 组内文件名可能带子目录（MiniMax Music 3 的 `config/`、`tokenizer/`、YuE2 的
+    // `sidecars/`）：只删文件的话这些子目录会空着，`remove_dir(dir)` 一定失败，
+    // 用户看到「删了还在」。所以先自底向上收空目录，再收落点目录本身。
     if entry.dir.is_some() {
+        for file in entry.files {
+            let Some(parent) = std::path::Path::new(file.filename).parent() else {
+                continue;
+            };
+            let mut current = dir.join(parent);
+            while current != dir && current.starts_with(&dir) {
+                if fs::remove_dir(&current).is_err() {
+                    break;
+                }
+                match current.parent() {
+                    Some(parent) => current = parent.to_path_buf(),
+                    None => break,
+                }
+            }
+        }
+        // 目录里还有别人的文件时 `remove_dir` 会失败，正好什么都不做。
         let _ = fs::remove_dir(&dir);
     }
     Ok(())

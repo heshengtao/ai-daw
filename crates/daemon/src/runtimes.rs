@@ -83,6 +83,10 @@ pub struct RuntimeStatus {
     pub recommended: bool,
     /// 本机能不能真跑（引擎用；ORT 恒为 true）。AMD 机器上的 CUDA = false。
     pub usable: bool,
+    /// audio.cpp 引擎实际能跑的版本（标记或 `--version` 探测）；ORT 恒为 `None`。
+    pub version: Option<String>,
+    /// 引擎装好了但版本比仓库钉的旧：界面提示「更新」而不是「下载」。ORT 恒为 false。
+    pub needs_update: bool,
 }
 
 struct Downloader {
@@ -305,6 +309,8 @@ pub fn statuses(app: &AppHandle) -> Vec<RuntimeStatus> {
                 device: String::new(),
                 recommended: false,
                 usable: true,
+                version: None,
+                needs_update: false,
             }
         })
         .collect();
@@ -328,6 +334,8 @@ pub fn statuses(app: &AppHandle) -> Vec<RuntimeStatus> {
                 device: s.device,
                 recommended: s.recommended,
                 usable: s.usable,
+                version: s.version,
+                needs_update: s.needs_update,
             }),
     );
     rows

@@ -48,6 +48,11 @@ project. Permissive licenses first; the non-commercial ones are called out separ
 | `soulx-svc-fp16hq` / `soulx-svc-fp32` | voice swap (SVC) | Apache-2.0 | SoulX-Singer-SVC (Soul AI Lab); ONNX split export on ModelScope |
 | `ace-step-turbo-q8` / `ace-step-turbo-bf16` | song generation (fast, 8-step turbo) | MIT | ACE-Step; GGUF weights from `audio-cpp/audio.cpp-gguf` (Hugging Face + ModelScope) |
 | `ace-step-base-bf16` / `ace-step-base-q8` | song generation (quality, 32–64-step base) | MIT | ACE-Step; GGUF weights from `audio-cpp/audio.cpp-gguf` (Hugging Face + ModelScope) |
+| `heartmula-q8-0` / `heartmula-f16` | song generation (lyrics + comma style tags, infinite mode) | Apache-2.0 | HeartMuLa-oss-3B; GGUF weights from `audio-cpp/audio.cpp-gguf` |
+| `minimax-music3-q4-0` / `-q8-0` / `-bf16` | song generation (caption + lyrics, multi-component package) | MiniMax model licence (not OSI) | MiniMax Music 3; GGUF package from `audio-cpp/MiniMax-Music3-GGUF` |
+| `stable-audio-3-small-music-*` / `-small-sfx-*` / `-medium-*` | text → music / SFX, init-audio & inpainting | **Stability Community Licence** (not OSI; commercial use needs a separate grant) | Stable Audio 3; GGUF weights from `audio-cpp/audio.cpp-gguf` |
+| `magenta-rt2-small-*` / `magenta-rt2-base-*` | text-style (or reference-audio) → 48 kHz instrumental | CC BY 4.0 | Magenta RealTime 2 (Google DeepMind); GGUF from `audio-cpp/Magenta-RealTime-2-GGUF` |
+| `mulacover-q8-0` / `mulacover-f16` | cover song from reference audio **or** melody + chord MIDI | **Upstream non-commercial** (MuLaCover MODEL_LICENSE) | MuLaCover (HeartMuLa); GGUF from `audio-cpp/audio.cpp-gguf` |
 | `qwen3-asr-1.7b` / `qwen3-asr-0.6b` | lyrics transcription (ASR) | Apache-2.0 | Qwen3-ASR (Alibaba); GGUF weights from `audio-cpp/audio.cpp-gguf` |
 | `crisperwhisper-2-large` | lyrics transcription (ASR) | MIT | CrisperWhisper 2.0; GGUF weights from `audio-cpp/audio.cpp-gguf` |
 | `muscriptor-small` / `-medium` / `-large` | audio → MIDI (multi-instrument) | **CC BY-NC 4.0** | Mirelo × Kyutai; GGUF conversions from `audio-cpp/audio.cpp-gguf` (Hugging Face + ModelScope), run by the `audiocpp` engine |
@@ -56,6 +61,8 @@ project. Permissive licenses first; the non-commercial ones are called out separ
 
 Three families are licensed **Creative Commons Attribution-NonCommercial 4.0
 International** — [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/).
+MuLaCover is a fourth: its upstream `MODEL_LICENSE` also restricts the weights and
+generated outputs to non-commercial use, without being CC BY-NC.
 They are optional, are not bundled, and are downloaded only when a user asks for them.
 **You may not use these weights for commercial purposes**, and this project cannot grant
 you such a right.

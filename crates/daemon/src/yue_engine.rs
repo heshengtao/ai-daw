@@ -531,7 +531,7 @@ fn resolve_model(wanted: Option<&str>) -> Result<ModelChoice, String> {
         return choice_of(entry)
             .ok_or_else(|| format!("「{}」还没下载完（下载管理器 → 模型）", entry.name));
     }
-    const ORDER: [&str; 7] = [
+    const ORDER: [&str; 12] = [
         "yue2-q8-0",
         "yue2-q4-0",
         "yue2-bf16",
@@ -539,13 +539,18 @@ fn resolve_model(wanted: Option<&str>) -> Result<ModelChoice, String> {
         "ace-step-turbo-bf16",
         "ace-step-base-bf16",
         "ace-step-base-q8",
+        "heartmula-q8-0",
+        "minimax-music3-q4-0",
+        "stable-audio-3-small-music-q8-0",
+        "magenta-rt2-small-q8-0",
+        "mulacover-q8-0",
     ];
     for id in ORDER {
         if let Some(choice) = catalog::by_id(id).and_then(choice_of) {
             return Ok(choice);
         }
     }
-    Err("还没下载写歌权重（下载管理器 → 模型 → YuE2 / ACE-Step）".into())
+    Err("还没下载写歌权重（下载管理器 → 模型）".into())
 }
 
 /// 清单条目 → 引擎要的那几样东西；整组没就位返回 `None`。
@@ -554,29 +559,41 @@ fn choice_of(entry: &'static catalog::ModelEntry) -> Option<ModelChoice> {
     // `group_dir` 要求**整组文件**都在同一个目录里：缺一个就还当没装好。
     let dir = catalog::group_dir(entry)?;
     let names: Vec<&str> = entry.files.iter().map(|f| f.filename).collect();
-    if family == "ace_step" {
-        // 自包含的单文件包：直接把 gguf 交给引擎（`path` 允许是一个文件）。
-        let file = names.into_iter().find(|name| name.ends_with(".gguf"))?;
+    if family == "yue2" {
+        // YuE2：模型目录 + 两个文件名（audio.cpp 拒绝绝对路径）。
+        let model_file = names.iter().copied().find(|name| name.starts_with("yue2-3b-"))?;
+        let vae_file = names.iter().copied().find(|name| name.starts_with("yue2-vae-"))?;
         return Some(ModelChoice {
             id: entry.id.to_string(),
             family,
             task: "gen",
-            path: dir.join(file),
+            path: dir,
+            session: serde_json::json!({
+                "yue2.model_gguf": model_file,
+                "yue2.vae_gguf": vae_file,
+            }),
+        });
+    }
+    if family == "minimax_music3" {
+        // 多组件包：`config/`、`tokenizer/` 与五个 gguf 必须同目录，引擎按包内相对路径读。
+        // 所以这里交**目录**，不指名某个 gguf。
+        return Some(ModelChoice {
+            id: entry.id.to_string(),
+            family,
+            task: "gen",
+            path: dir,
             session: serde_json::json!({}),
         });
     }
-    // YuE2：模型目录 + 两个文件名（audio.cpp 拒绝绝对路径）。
-    let model_file = names.iter().copied().find(|name| name.starts_with("yue2-3b-"))?;
-    let vae_file = names.iter().copied().find(|name| name.starts_with("yue2-vae-"))?;
+    // 其余家族（ACE-Step / HeartMuLa / Stable Audio / Magenta / MuLaCover）都是自包含的
+    // 单文件包：直接把 gguf 交给引擎（`path` 允许是一个文件）。
+    let file = names.into_iter().find(|name| name.ends_with(".gguf"))?;
     Some(ModelChoice {
         id: entry.id.to_string(),
         family,
         task: "gen",
-        path: dir,
-        session: serde_json::json!({
-            "yue2.model_gguf": model_file,
-            "yue2.vae_gguf": vae_file,
-        }),
+        path: dir.join(file),
+        session: serde_json::json!({}),
     })
 }
 
@@ -759,6 +776,18 @@ fn boot(
     boot_choice(app, pack, device, resolve_model(wanted)?)
 }
 
+/// 只有 v0.9.6 才有的家族：老引擎（v0.9.3）里没有它们的实现。
+///
+/// `yue2` / `ace_step` / `muscriptor` 在 0.9.3 就有，老安装照常能跑——不因为版本旧就把
+/// 用户挡在自己的旧工程外面。
+const NEW_ENGINE_FAMILIES: &[&str] = &[
+    "heartmula",
+    "minimax_music3",
+    "stable_audio",
+    "magenta_realtime_2",
+    "mulacover",
+];
+
 /// 用**已经解析好的**权重拉起引擎：写歌与 MuScriptor 转录共用这一条（只有 `task` 不同）。
 fn boot_choice(
     app: &crate::tauri_api::AppHandle,
@@ -775,6 +804,28 @@ fn boot_choice(
         .state::<crate::manager::StoreRuntime>()
         .network()
         .yue_lora;
+    // 新家族是随引擎 v0.9.6 一起进来的：老二进制没有它们的实现，硬起只会「启动后立刻退出」。
+    // 先探一次版本（`--version`），给出可执行的提示；0.9.6 的老安装会被自愈补上标记。
+    if NEW_ENGINE_FAMILIES.contains(&choice.family) {
+        let version = engine::adopt_version(pack);
+        if version.as_deref() != Some(engine::VERSION) {
+            return Err(format!(
+                "当前 audio.cpp 引擎是 {}，{} 需要 {}：到「管理器 → 运行时」更新一次引擎（约 0.3 GB）",
+                version.unwrap_or_else(|| "未知版本".into()),
+                choice.family,
+                engine::VERSION
+            ));
+        }
+    }
+    // 新家族（HeartMuLa / MiniMax Music 3 / Stable Audio / Magenta / MuLaCover）的规格不在
+    // 安装包的解包清单里：按需写进 `model_specs/`。老安装 + 新引擎都靠这一步兜住——
+    // 缺了它，引擎按 `family` 找不到 spec 会直接拒绝启动。
+    if engine::MUSIC_SPECS
+        .iter()
+        .any(|(name, _)| *name == choice.family)
+    {
+        engine::ensure_music_spec(pack, choice.family)?;
+    }
     let config = write_config(device, &choice, port, cuda_perf, &lora)?;
     let dir = engine::dir_of(pack);
 
@@ -928,6 +979,22 @@ pub struct ComposeArgs {
     pub style: String,
     /// 歌词（带 `[Verse]` / `[Chorus]` 这类结构标签）。留空 = 纯器乐。
     pub lyrics: String,
+    /// **参考音频**（服务器本地 WAV 路径）。
+    ///
+    /// 三家在用：Stable Audio 的 init-audio / inpainting、Magenta RealTime 2 的风格参考、
+    /// MuLaCover 的参考翻唱。与 `melody_file` / `chord_file` 互斥（MuLaCover 的规矩）。
+    pub audio: Option<String>,
+    /// MuLaCover 的 MIDI 路线：旋律 MIDI（服务器本地路径）。
+    ///
+    /// 走这条路要 `melody_file` + `chord_file` **同时给**；给了它就别再给 `audio`。
+    pub melody_file: Option<String>,
+    /// MuLaCover 的 MIDI 路线：和弦 MIDI（与 `melody_file` 成对出现）。
+    pub chord_file: Option<String>,
+    /// 风格标签（HeartMuLa / MuLaCover 的 `tags`，逗号分隔）。省略 = 用 `style`。
+    ///
+    /// 这两家的 `style` 是给人看的同一句话，协议里叫 `tags` 且要逗号分隔——所以留一个
+    /// 显式覆盖口，别逼用户为了「genre, mood, instrument」格式改写 `style`。
+    pub tags: Option<String>,
     /// 直接给一段 ABC 谱（空 = 让模型自己写）。
     pub abc: String,
     /// 从文件读 ABC 谱（与 `abc` 二选一；`abc` 优先）。
@@ -1043,8 +1110,135 @@ fn family_of(args: &ComposeArgs) -> &'static str {
 fn request_body(args: &ComposeArgs, family: &str) -> serde_json::Value {
     match family {
         "ace_step" => ace_step_body(args),
+        "heartmula" => heartmula_body(args),
+        "minimax_music3" => minimax_music3_body(args),
+        "stable_audio" => stable_audio_body(args),
+        "magenta_realtime_2" => magenta_body(args),
+        "mulacover" => mulacover_body(args),
         _ => yue2_body(args),
     }
+}
+
+/// 新家族的公共外壳：`model` + `request { text, audio?, options }`。
+///
+/// 这几家吃的是 audio.cpp 的**通用**字段：`text` 是提示 / 歌词 / caption（各家解释不同），
+/// `options` 放家族专属旋钮，参考音频走 `audio`（服务器本地 WAV 路径，不能是局域网路径——
+/// 引擎进程跑在同一台机器上）。只有真正吃音频的家族才带 `audio`。
+fn gen_body(
+    family: &str,
+    text: &str,
+    audio: Option<&str>,
+    options: serde_json::Value,
+) -> serde_json::Value {
+    let mut request = serde_json::json!({ "text": text, "options": options });
+    if let Some(path) = audio.map(str::trim).filter(|path| !path.is_empty()) {
+        request["audio"] = serde_json::json!(path);
+    }
+    serde_json::json!({ "model": family, "request": request })
+}
+
+/// 32 位种子：引擎侧 `seed` 是 u32，`args.seed()` 给的是 u64（纳秒余数），取低 32 位。
+fn seed32(args: &ComposeArgs) -> u32 {
+    (args.seed() % u32::MAX as u64) as u32
+}
+
+/// 风格标签：显式 `tags` 优先，否则用 `style`（HeartMuLa / MuLaCover 协议里都叫 `tags`）。
+fn tags_of(args: &ComposeArgs) -> String {
+    args.tags
+        .clone()
+        .filter(|tags| !tags.trim().is_empty())
+        .unwrap_or_else(|| args.style.clone())
+}
+
+/// HeartMuLa：歌词 + 逗号分隔的 tags；长曲走 `infinite_mode` 分块续写。
+///
+/// 歌词是硬要求（空歌词引擎直接 400），由 [`validate_family`] 在提交前挡掉。
+fn heartmula_body(args: &ComposeArgs) -> serde_json::Value {
+    let duration = args.duration();
+    let mut options = serde_json::json!({
+        "tags": tags_of(args),
+        "duration_sec": duration,
+        "num_inference_steps": args.steps().min(32),
+        "seed": seed32(args),
+    });
+    // 超过 3 分钟就别指望一次自回归跑完：切成有界 chunk（协议默认单块 4 分钟）。
+    if duration > 180.0 {
+        options["infinite_mode"] = serde_json::json!(true);
+    }
+    if !args.lyrics.trim().is_empty() {
+        options["lyrics"] = serde_json::json!(args.lyrics);
+    }
+    gen_body("heartmula", args.lyrics.as_str(), None, options)
+}
+
+/// MiniMax Music 3：`text` 是 caption（音色 / 编曲 / 制作），`options.lyrics` 必填。
+fn minimax_music3_body(args: &ComposeArgs) -> serde_json::Value {
+    let options = serde_json::json!({
+        "lyrics": args.lyrics,
+        "duration_sec": args.duration(),
+        "num_inference_steps": args.steps().clamp(8, 60),
+        "seed": seed32(args),
+    });
+    gen_body("minimax_music3", args.style.as_str(), None, options)
+}
+
+/// Stable Audio 3：文本 → 音乐 / 音效；给了参考音频就是 init-audio（强度默认 1.0）。
+fn stable_audio_body(args: &ComposeArgs) -> serde_json::Value {
+    let audio = args
+        .audio
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty());
+    let mut options = serde_json::json!({
+        "duration_sec": args.duration(),
+        "num_inference_steps": args.steps().clamp(1, 64),
+        "seed": seed32(args),
+    });
+    if audio.is_some() {
+        options["audio_input_kind"] = serde_json::json!("init_audio");
+    }
+    gen_body("stable_audio", args.style.as_str(), audio, options)
+}
+
+/// Magenta RealTime 2：风格提示 → 48 kHz 器乐；`text` 描述音乐本身（不是歌词）。
+fn magenta_body(args: &ComposeArgs) -> serde_json::Value {
+    let options = serde_json::json!({
+        // 单次请求就是一段独立的曲子；引擎默认只有 10 秒，界面的时长旋钮夹在这个范围内。
+        "duration_sec": args.duration().clamp(4.0, 120.0),
+        "seed": seed32(args),
+    });
+    gen_body(
+        "magenta_realtime_2",
+        args.style.as_str(),
+        args.audio.as_deref(),
+        options,
+    )
+}
+
+/// MuLaCover：歌词 + tags + 参考音频**或**「旋律 + 和弦 MIDI」→ 翻唱。
+fn mulacover_body(args: &ComposeArgs) -> serde_json::Value {
+    let mut options = serde_json::json!({
+        "tags": tags_of(args),
+        "duration_sec": args.duration(),
+        "seed": seed32(args),
+    });
+    if !args.lyrics.trim().is_empty() {
+        options["lyrics"] = serde_json::json!(args.lyrics);
+    }
+    for (key, value) in [
+        ("melody_file", &args.melody_file),
+        ("chord_file", &args.chord_file),
+    ] {
+        if let Some(path) = value.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            options[key] = serde_json::json!(path);
+        }
+    }
+    let text = if args.lyrics.trim().is_empty() {
+        args.style.as_str()
+    } else {
+        args.lyrics.as_str()
+    };
+    gen_body("mulacover", text, args.audio.as_deref(), options)
 }
 
 /// 这份 ACE-Step 权重是不是 **Turbo** 档。
@@ -1241,6 +1435,54 @@ fn prefix_frames_for(codes: usize, sample_rate: f64, total_frames: u64) -> u64 {
     ((prefix_secs * sample_rate).round() as u64).min(total_frames)
 }
 
+/// 提交前的家族体检：缺必需输入时立刻报清楚，别让引擎跑几分钟再回 400。
+///
+/// 各家族的「必需」不一样，且都是**硬约束**（不是界面提示）：
+/// - ACE-Step / Stable Audio / Magenta：要一句描述（它们的提示词就是那句描述）；
+/// - HeartMuLa / MiniMax Music 3：要歌词；
+/// - MuLaCover：要参考音频，或「旋律 MIDI + 和弦 MIDI」二选一（两者互斥）。
+fn validate_family(args: &ComposeArgs, family: &str) -> Result<(), String> {
+    match family {
+        "ace_step" if args.style.trim().is_empty() => {
+            Err("ACE-Step 需要一句音乐描述（它会按这句定风格）".into())
+        }
+        "heartmula" if args.lyrics.trim().is_empty() => {
+            Err("HeartMuLa 需要歌词：它是「歌词 + 风格标签 → 整首」的模型".into())
+        }
+        "minimax_music3" if args.style.trim().is_empty() => {
+            Err("MiniMax Music 3 需要一句 caption（风格栏）：音色、编曲、制作都靠它".into())
+        }
+        "minimax_music3" if args.lyrics.trim().is_empty() => {
+            Err("MiniMax Music 3 需要歌词（caption 放风格栏）".into())
+        }
+        "stable_audio" | "magenta_realtime_2" if args.style.trim().is_empty() => {
+            Err("这个模型只读风格描述（风格栏），不读歌词".into())
+        }
+        "mulacover" => {
+            let has_midi = args
+                .melody_file
+                .as_deref()
+                .is_some_and(|path| !path.trim().is_empty())
+                && args
+                    .chord_file
+                    .as_deref()
+                    .is_some_and(|path| !path.trim().is_empty());
+            let has_audio = args
+                .audio
+                .as_deref()
+                .is_some_and(|path| !path.trim().is_empty());
+            if !has_audio && !has_midi {
+                return Err("MuLaCover 需要参考音频，或旋律 MIDI + 和弦 MIDI（二选一）".into());
+            }
+            if has_audio && has_midi {
+                return Err("MuLaCover 的参考音频与 MIDI 输入互斥：只留一个".into());
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// 续写只对 YuE2 有意义。
 ///
 /// ACE-Step 的请求体里根本没有 `semantic_prefix` 字段：前缀会被**静默忽略**，结果就是
@@ -1284,9 +1526,9 @@ pub fn ai_yue_compose(app: crate::tauri_api::AppHandle, args: ComposeArgs) -> Re
         return Err("风格和歌词至少给一样".into());
     }
     // ACE-Step 的提示词就是那句描述本身：只有歌词没有描述，引擎会直接回 400。
-    if family_of(&args) == "ace_step" && args.style.trim().is_empty() {
-        return Err("ACE-Step 需要一句音乐描述（它会按这句定风格）".into());
-    }
+    // 其它家族各有各的硬要求（HeartMuLa 要歌词、MuLaCover 要参考音频或 MIDI…），
+    // 统一在提交前体检——缺什么现在就说清楚。
+    validate_family(&args, family_of(&args))?;
     // 续写只对 YuE2 有意义：ACE-Step 会静默忽略前缀，等于又写了一首无关的歌。
     reject_prefix_outside_yue2(&args, family_of(&args))?;
     if engine_state().busy.swap(true, Ordering::SeqCst) {
@@ -1903,6 +2145,11 @@ fn default_track_name(family: &str, args: &ComposeArgs) -> String {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| match family {
             "ace_step" => "ACE-Step 写歌".to_string(),
+            "heartmula" => "HeartMuLa 写歌".to_string(),
+            "minimax_music3" => "MiniMax Music 3 写歌".to_string(),
+            "stable_audio" => "Stable Audio 写歌".to_string(),
+            "magenta_realtime_2" => "Magenta RealTime 2".to_string(),
+            "mulacover" => "MuLaCover 翻唱".to_string(),
             _ => "YuE2 写歌".to_string(),
         })
 }
@@ -2723,5 +2970,146 @@ mod tests {
             semantic_sidecar("C:\\yue2\\take.flac"),
             PathBuf::from("C:\\yue2\\take.semantic.json")
         );
+    }
+
+    /// HeartMuLa：歌词进 `options.lyrics`，风格进 `tags`；长曲自动开分块续写。
+    ///
+    /// 时长超过 3 分钟还单次自回归跑，会撞上上下文上限并把尾段截掉——所以走 `infinite_mode`。
+    #[test]
+    fn heartmula_body_carries_lyrics_tags_and_infinite_mode() {
+        let args = ComposeArgs {
+            style: "pop, bright".into(),
+            lyrics: "[Verse] hello".into(),
+            duration: Some(240.0),
+            tags: Some("pop,bright,drums".into()),
+            ..Default::default()
+        };
+        let body = request_body(&args, "heartmula");
+        assert_eq!(body["model"], "heartmula");
+        assert_eq!(body["request"]["options"]["tags"], "pop,bright,drums");
+        assert_eq!(body["request"]["options"]["lyrics"], "[Verse] hello");
+        assert_eq!(body["request"]["options"]["infinite_mode"], true);
+        // `text` 也放歌词：引擎在 options 缺 lyrics 时会回落到它。
+        assert_eq!(body["request"]["text"], "[Verse] hello");
+    }
+
+    /// 短歌不该开分块：infinite_mode 会把一次生成拆成多次请求，短歌反而更慢。
+    #[test]
+    fn heartmula_short_song_stays_single_pass() {
+        let args = ComposeArgs {
+            style: "pop".into(),
+            lyrics: "la".into(),
+            duration: Some(120.0),
+            ..Default::default()
+        };
+        let body = request_body(&args, "heartmula");
+        assert!(body["request"]["options"].get("infinite_mode").is_none());
+        // 没给 tags 时用 style 兜底（协议里没有 style 字段）。
+        assert_eq!(body["request"]["options"]["tags"], "pop");
+    }
+
+    /// MiniMax Music 3：caption 走 `text`，歌词走 `options.lyrics`（两者不是一回事）。
+    #[test]
+    fn minimax_body_splits_caption_and_lyrics() {
+        let args = ComposeArgs {
+            style: "warm female vocal, clean pop production".into(),
+            lyrics: "[verse] city lights".into(),
+            duration: Some(30.0),
+            steps: Some(100),
+            ..Default::default()
+        };
+        let body = request_body(&args, "minimax_music3");
+        assert_eq!(body["model"], "minimax_music3");
+        assert_eq!(
+            body["request"]["text"],
+            "warm female vocal, clean pop production"
+        );
+        assert_eq!(body["request"]["options"]["lyrics"], "[verse] city lights");
+        // 步数夹在 8..=60：协议的流匹配步数上限就这么多，多给的会被 400。
+        assert_eq!(body["request"]["options"]["num_inference_steps"], 60);
+    }
+
+    /// Stable Audio：参考音频 = init-audio；没有参考就**不发** `audio_input_kind`。
+    #[test]
+    fn stable_audio_marks_reference_audio_as_init() {
+        let plain = ComposeArgs {
+            style: "uplifting house".into(),
+            duration: Some(30.0),
+            ..Default::default()
+        };
+        let body = request_body(&plain, "stable_audio");
+        assert_eq!(body["request"]["text"], "uplifting house");
+        assert!(body["request"].get("audio").is_none());
+        assert!(body["request"]["options"].get("audio_input_kind").is_none());
+
+        let with_ref = ComposeArgs {
+            style: "tight snare fill".into(),
+            audio: Some("C:\\refs\\take.wav".into()),
+            ..Default::default()
+        };
+        let body = request_body(&with_ref, "stable_audio");
+        assert_eq!(body["request"]["audio"], "C:\\refs\\take.wav");
+        assert_eq!(body["request"]["options"]["audio_input_kind"], "init_audio");
+    }
+
+    /// MuLaCover：参考音频与「旋律 + 和弦 MIDI」互斥，缺输入要在提交前挡掉。
+    #[test]
+    fn mulacover_rejects_missing_or_conflicting_inputs() {
+        let empty = ComposeArgs {
+            style: "folk".into(),
+            lyrics: "la".into(),
+            ..Default::default()
+        };
+        assert!(validate_family(&empty, "mulacover").is_err());
+
+        // 只给旋律 MIDI 不够：和弦是另一条必需输入。
+        let melody_only = ComposeArgs {
+            melody_file: Some("C:\\midi\\melody.mid".into()),
+            ..Default::default()
+        };
+        assert!(validate_family(&melody_only, "mulacover").is_err());
+
+        let midi = ComposeArgs {
+            melody_file: Some("C:\\midi\\melody.mid".into()),
+            chord_file: Some("C:\\midi\\chord.mid".into()),
+            ..Default::default()
+        };
+        assert!(validate_family(&midi, "mulacover").is_ok());
+        let body = request_body(&midi, "mulacover");
+        assert_eq!(body["request"]["options"]["melody_file"], "C:\\midi\\melody.mid");
+        assert_eq!(body["request"]["options"]["chord_file"], "C:\\midi\\chord.mid");
+
+        let both = ComposeArgs {
+            audio: Some("C:\\refs\\take.wav".into()),
+            melody_file: Some("C:\\midi\\melody.mid".into()),
+            chord_file: Some("C:\\midi\\chord.mid".into()),
+            ..Default::default()
+        };
+        assert!(validate_family(&both, "mulacover").is_err());
+    }
+
+    /// 各家族的硬要求都挡在提交前：别让引擎跑几分钟再回 400。
+    #[test]
+    fn validate_family_reports_missing_required_inputs() {
+        let only_style = ComposeArgs {
+            style: "pop".into(),
+            ..Default::default()
+        };
+        // 需要歌词的两家
+        assert!(validate_family(&only_style, "heartmula").is_err());
+        assert!(validate_family(&only_style, "minimax_music3").is_err());
+        // 只读描述的三家
+        assert!(validate_family(&only_style, "ace_step").is_ok());
+        assert!(validate_family(&only_style, "stable_audio").is_ok());
+        assert!(validate_family(&only_style, "magenta_realtime_2").is_ok());
+
+        let only_lyrics = ComposeArgs {
+            lyrics: "la".into(),
+            ..Default::default()
+        };
+        assert!(validate_family(&only_lyrics, "stable_audio").is_err());
+        assert!(validate_family(&only_lyrics, "magenta_realtime_2").is_err());
+        // YuE2 两种都能跑
+        assert!(validate_family(&only_lyrics, "yue2").is_ok());
     }
 }

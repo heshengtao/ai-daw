@@ -45,7 +45,9 @@ export function missingFiles(model: ModelStatus): number {
  * 用户点下载之前就该知道这条限制。
  */
 export function isNonCommercial(model: { license: string }): boolean {
-  return /^CC[- ]BY[- ]NC/i.test(model.license);
+  const license = model.license;
+  // CC BY-NC 系列 + 我们自己给的上游许可标签（`LicenseRef-…-NC`，例如 MuLaCover）。
+  return /^CC[- ]BY[- ]NC/i.test(license) || /(^|[-_])NC($|[-_])/.test(license);
 }
 
 /** 人类可读体积（`1.5 GB` / `352.0 MB`）。 */

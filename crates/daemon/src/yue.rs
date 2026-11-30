@@ -84,6 +84,10 @@ pub struct YueStatus {
     pub usable: bool,
     /// 这份后端自己的目录（给「显示位置」用）。
     pub dir: String,
+    /// 实际能跑的版本（标记文件优先，缺失时探测 `--version`）；没装 / 探测不出是 `None`。
+    pub version: Option<String>,
+    /// 已装好但版本比仓库钉的旧（例如 v0.9.3 装的 CPU 包）：界面提示「更新」而不是「下载」。
+    pub needs_update: bool,
 }
 
 struct Downloader {
@@ -457,6 +461,8 @@ pub fn statuses(app: &AppHandle) -> Vec<YueStatus> {
             recommended: pack.device == best,
             usable: usable(pack.device),
             dir: engine::dir_of(pack).to_string_lossy().into_owned(),
+            version: engine::installed(pack).then(|| engine::adopt_version(pack)).flatten(),
+            needs_update: engine::installed(pack) && engine::needs_update(pack),
         })
         .collect();
 
@@ -483,6 +489,10 @@ pub fn statuses(app: &AppHandle) -> Vec<YueStatus> {
                     recommended: false,
                     usable: true,
                     dir: engine::dir_of(target.pack).to_string_lossy().into_owned(),
+                    version: engine::installed(target.pack)
+                        .then(|| engine::adopt_version(target.pack))
+                        .flatten(),
+                    needs_update: engine::installed(target.pack) && engine::needs_update(target.pack),
                 },
             );
         }
@@ -494,9 +504,10 @@ pub fn statuses(app: &AppHandle) -> Vec<YueStatus> {
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub fn ai_yue_install(app: AppHandle, id: String) -> Result<(), String> {
     let target = parse_id(&id)?;
-    if engine::installed(target.pack) {
+    if engine::installed(target.pack) && !engine::needs_update(target.pack) {
         // 已经装好也要回一个 done：设置页的 `installAndWait` 在等这个事件，
         // 不发的它就会一直挂着（macOS 的 CPU 项天然是「已安装」状态）。
+        // 旧版本（needs_update）不在这里短路：那就是「更新」，要走下面的真正下载。
         emit(
             &app,
             &id,
@@ -785,6 +796,9 @@ fn install_now(app: &AppHandle, pack: &'static EnginePack) -> Result<(), String>
     }
 
     let _ = fs::remove_dir(&staging);
+    // 版本标记：`installed()` 连它一起校验。没有它，从 v0.9.3 升上来的老目录会被当成
+    // 「已装好」，而旧二进制根本没有 magenta / mulacover 这些新家族。
+    engine::write_version(pack)?;
     Ok(())
 }
 
@@ -995,7 +1009,7 @@ mod tests {
     /// 区域偏好要同时改变顺序**并保留另一边**（国内失败还能回退 GitHub，反之亦然）。
     #[test]
     fn candidate_order_follows_the_region() {
-        let archive = engine::archive("audio-v0.9.3-bin-windows-x64-cpu-portable.zip").unwrap();
+        let archive = engine::archive("audio-v0.9.6-bin-windows-x64-cpu-portable.zip").unwrap();
         let network = StoreNetwork::default();
         let intl = candidates(archive, &network, Some("intl"));
         let cn = candidates(archive, &network, Some("cn"));

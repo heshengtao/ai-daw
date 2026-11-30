@@ -221,6 +221,29 @@ macro_rules! ace_step_file {
     };
 }
 
+/// 新族音乐权重的一条文件：HF / 魔搭各自钉在自己的 commit 上。
+///
+/// 两边的仓库路径同名、字节一致，但**revision 不是同一个**（魔搭有自己的仓库树），
+/// 所以分开传。两个都必须是 40 位 commit sha——`every_source_is_pinned_to_a_commit`
+/// 会拦下任何 `master` / `main`。
+macro_rules! ac_gguf {
+    ($repo:literal, $hf:literal, $ms:literal, $path:literal, $name:literal, $size:expr, $sha:literal) => {
+        ModelFile {
+            filename: $name,
+            approx_bytes: $size,
+            sha256: $sha,
+            sources: &[
+                ModelSource::new("hf", "intl", concat!(
+                        "https://huggingface.co/", $repo, "/resolve/", $hf, "/", $path
+                    )),
+                ModelSource::new("modelscope", "cn", concat!(
+                        "https://modelscope.cn/models/", $repo, "/resolve/", $ms, "/", $path
+                    )),
+            ],
+        }
+    };
+}
+
 /// 清单。
 pub static CATALOG: &[ModelEntry] = &[    ModelEntry {
         id: "basic-pitch",
@@ -970,6 +993,249 @@ pub static CATALOG: &[ModelEntry] = &[    ModelEntry {
             "2fb7bc3627c79bc99486510619d4264da22d40814edff0415dd3337164336e4a"
         )],
     },
+    // ---- 音乐生成：audio.cpp 的其余家族（HeartMuLa / MiniMax Music 3 / Stable Audio 3 /
+    // Magenta RealTime 2 / MuLaCover）----
+    //
+    // 与 YuE2 / ACE-Step 同一套姿态：不随包、按需下载，整组文件落在同一个目录里。
+    // 除 MiniMax Music 3 外都是**单文件自包含**包，直接把 .gguf 交给引擎；MiniMax 是
+    // 「5 个权重 + config/tokenizer」的多组件包，缺一个都起不来，所以按精度分目录平铺。
+    //
+    // 许可差异是产品事实，不是注释：HeartMuLa / Magenta 宽松，Stable Audio 3 是 Stability
+    // 社区许可、MiniMax Music 3 是 MiniMax 自有许可、**MuLaCover 上游明确限定非商业**。
+    // 界面把 `license` 原样显示在模型卡上，别改写成「开源」。
+
+    // HeartMuLa：歌词 + 逗号分隔的风格 tags；长曲靠 `infinite_mode` 分块续写。
+    ModelEntry {
+        id: "heartmula-q8-0",
+        name: "HeartMuLa 3B · Q8_0（歌词 + 风格标签）",
+        feature: "compose",
+        license: "Apache-2.0",
+        dir: Some("heartmula"),
+        bundled: false,
+        files: &[
+            ac_gguf!("audio-cpp/audio.cpp-gguf", "dac3915042a8ddfbb79f87b108214fda57e4b753", "0c07af9588b55dadbe3c6dd970b059367d4db5e2", "HeartMuLa-GGUF/heartmula-q8_0.gguf", "heartmula-q8_0.gguf", 7659762592, "5c3e42171ec012ba7420e3841e2a36e68e36177863b5e76793393afecd10cfbd"),
+        ],
+    },
+    ModelEntry {
+        id: "heartmula-f16",
+        name: "HeartMuLa 3B · F16",
+        feature: "compose",
+        license: "Apache-2.0",
+        dir: Some("heartmula"),
+        bundled: false,
+        files: &[
+            ac_gguf!("audio-cpp/audio.cpp-gguf", "dac3915042a8ddfbb79f87b108214fda57e4b753", "0c07af9588b55dadbe3c6dd970b059367d4db5e2", "HeartMuLa-GGUF/heartmula-f16.gguf", "heartmula-f16.gguf", 11204759552, "77d47b5c4ffd93ac839c95761c881dac7f0732ef144ea74ab1e7d4bbb9c1fdf3"),
+        ],
+    },
+    // MiniMax Music 3：多组件包。`caption` 走请求的 `text`，歌词走 `options.lyrics`（必填）。
+    ModelEntry {
+        id: "minimax-music3-q4-0",
+        name: "MiniMax Music 3 · Q4_0（caption + 歌词 · 默认）",
+        feature: "compose",
+        license: "LicenseRef-MiniMax-Music3",
+        dir: Some("minimax-music3-q4-0"),
+        bundled: false,
+        files: &[
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config.json", "config.json", 107, "1ffcff67d916d5519d1ef9a36853232ee6bcb7e14a936623c4e85559f5dce106"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config/language_model.json", "config/language_model.json", 1596, "34ded58fcd5e8181557f1417e76af9f3e95109a5ce113a4771fd16f8625b53c0"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config/rvq_depth_decoder.json", "config/rvq_depth_decoder.json", 274, "b38c7f72d4b2fa8667442071f9e4a63ca5a7b5d0859e5e64ee7f79c4bc64520c"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config/condition_encoder.json", "config/condition_encoder.json", 292, "1cdea3f36506719128ae4a29cdfff74b1134e607eb4a504ce6d810568fac8263"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config/transformer.json", "config/transformer.json", 294, "f60856be934127a8b8223510aff2e38a9efd8bbdbc230c3d3339b96e2cb12f00"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config/vocoder.json", "config/vocoder.json", 251, "4161afd07ba7d5b949e29c8a7a005592259fba73e9110b6ece9dfd38d3489eac"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "tokenizer/tokenizer.json", "tokenizer/tokenizer.json", 11423801, "b1537fa9e59a537276ecbc2e12d0438edff635a1f4a4948e679774b5feb3e610"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "tokenizer/tokenizer_config.json", "tokenizer/tokenizer_config.json", 377, "1689852cc9c45010de040c8302a8acdc0d2c4c6c740dd7e9dd0a8c704e16eada"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "language_model_q4_0.gguf", "language_model_q4_0.gguf", 6006866496, "6f621dd636320403c03e9f755b3e2047f5754d055e0fcc6c0c444ae52ffbfa90"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "transformer_q4_0.gguf", "transformer_q4_0.gguf", 1396392768, "18d3b2461a2988f59e197ccf05dc3931663099290b42443baa2a30e4fd15e506"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "rvq_depth_decoder_q8_0.gguf", "rvq_depth_decoder_q8_0.gguf", 714028960, "d5b7495fb1a7845abfeab13df829510de442fd4ea0fd55467fe9895fe8ec5db6"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "condition_encoder.gguf", "condition_encoder.gguf", 100678368, "ae4be8b6154645b0717d1928f5c195359bdee8fd025099c49954ed302257cd20"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "vocoder.gguf", "vocoder.gguf", 216705376, "5d40e6d52349d50d2aeaaaf6ba934afbf490e4cbc1ba5bb715c3133ea45cdca4"),
+        ],
+    },
+    ModelEntry {
+        id: "minimax-music3-q8-0",
+        name: "MiniMax Music 3 · Q8_0",
+        feature: "compose",
+        license: "LicenseRef-MiniMax-Music3",
+        dir: Some("minimax-music3-q8-0"),
+        bundled: false,
+        files: &[
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config.json", "config.json", 107, "1ffcff67d916d5519d1ef9a36853232ee6bcb7e14a936623c4e85559f5dce106"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config/language_model.json", "config/language_model.json", 1596, "34ded58fcd5e8181557f1417e76af9f3e95109a5ce113a4771fd16f8625b53c0"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config/rvq_depth_decoder.json", "config/rvq_depth_decoder.json", 274, "b38c7f72d4b2fa8667442071f9e4a63ca5a7b5d0859e5e64ee7f79c4bc64520c"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config/condition_encoder.json", "config/condition_encoder.json", 292, "1cdea3f36506719128ae4a29cdfff74b1134e607eb4a504ce6d810568fac8263"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config/transformer.json", "config/transformer.json", 294, "f60856be934127a8b8223510aff2e38a9efd8bbdbc230c3d3339b96e2cb12f00"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config/vocoder.json", "config/vocoder.json", 251, "4161afd07ba7d5b949e29c8a7a005592259fba73e9110b6ece9dfd38d3489eac"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "tokenizer/tokenizer.json", "tokenizer/tokenizer.json", 11423801, "b1537fa9e59a537276ecbc2e12d0438edff635a1f4a4948e679774b5feb3e610"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "tokenizer/tokenizer_config.json", "tokenizer/tokenizer_config.json", 377, "1689852cc9c45010de040c8302a8acdc0d2c4c6c740dd7e9dd0a8c704e16eada"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "language_model_q8_0.gguf", "language_model_q8_0.gguf", 9889350208, "cf8a9b01bb0ea2e930f1df023e524d1ec2de595553775bcd3f9c5e5187419e72"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "transformer_q8_0.gguf", "transformer_q8_0.gguf", 2606842688, "40ed8a14884e9ac1b40625edd0dc14138c3d3d62803e2b5903f008dec60e61ac"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "rvq_depth_decoder_q8_0.gguf", "rvq_depth_decoder_q8_0.gguf", 714028960, "d5b7495fb1a7845abfeab13df829510de442fd4ea0fd55467fe9895fe8ec5db6"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "condition_encoder.gguf", "condition_encoder.gguf", 100678368, "ae4be8b6154645b0717d1928f5c195359bdee8fd025099c49954ed302257cd20"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "vocoder.gguf", "vocoder.gguf", 216705376, "5d40e6d52349d50d2aeaaaf6ba934afbf490e4cbc1ba5bb715c3133ea45cdca4"),
+        ],
+    },
+    ModelEntry {
+        id: "minimax-music3-bf16",
+        name: "MiniMax Music 3 · BF16",
+        feature: "compose",
+        license: "LicenseRef-MiniMax-Music3",
+        dir: Some("minimax-music3-bf16"),
+        bundled: false,
+        files: &[
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config.json", "config.json", 107, "1ffcff67d916d5519d1ef9a36853232ee6bcb7e14a936623c4e85559f5dce106"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config/language_model.json", "config/language_model.json", 1596, "34ded58fcd5e8181557f1417e76af9f3e95109a5ce113a4771fd16f8625b53c0"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config/rvq_depth_decoder.json", "config/rvq_depth_decoder.json", 274, "b38c7f72d4b2fa8667442071f9e4a63ca5a7b5d0859e5e64ee7f79c4bc64520c"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config/condition_encoder.json", "config/condition_encoder.json", 292, "1cdea3f36506719128ae4a29cdfff74b1134e607eb4a504ce6d810568fac8263"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config/transformer.json", "config/transformer.json", 294, "f60856be934127a8b8223510aff2e38a9efd8bbdbc230c3d3339b96e2cb12f00"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "config/vocoder.json", "config/vocoder.json", 251, "4161afd07ba7d5b949e29c8a7a005592259fba73e9110b6ece9dfd38d3489eac"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "tokenizer/tokenizer.json", "tokenizer/tokenizer.json", 11423801, "b1537fa9e59a537276ecbc2e12d0438edff635a1f4a4948e679774b5feb3e610"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "tokenizer/tokenizer_config.json", "tokenizer/tokenizer_config.json", 377, "1689852cc9c45010de040c8302a8acdc0d2c4c6c740dd7e9dd0a8c704e16eada"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "language_model_bf16.gguf", "language_model_bf16.gguf", 17169013056, "61692fa58e77f83dd5014d6bb70a6ebbba95e79b3c3619c495b2c4949c0aa6f2"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "transformer_bf16.gguf", "transformer_bf16.gguf", 9727687200, "bd6f9cd595684f782650a5bed3e3f3715b949c7d78762dab036ff7b4e8ac4576"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "rvq_depth_decoder_bf16.gguf", "rvq_depth_decoder_bf16.gguf", 1292062336, "986ca48662fcf64dd249ee8bc07d479724d195fa6cf1ace72b582140f1d4db7b"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "condition_encoder.gguf", "condition_encoder.gguf", 100678368, "ae4be8b6154645b0717d1928f5c195359bdee8fd025099c49954ed302257cd20"),
+            ac_gguf!("audio-cpp/MiniMax-Music3-GGUF", "46fe77f8bb395ccdbe797d784225f7b84866e7ce", "36fae5a2fd92e47b60a7f1cfab816b4124195850", "vocoder.gguf", "vocoder.gguf", 216705376, "5d40e6d52349d50d2aeaaaf6ba934afbf490e4cbc1ba5bb715c3133ea45cdca4"),
+        ],
+    },
+    // Stable Audio 3：文本 → 音乐 / 音效；带参考音频时是 init-audio 或 inpainting。
+    // 权重走 Stability 社区许可（不是 OSI 开源），商用需另行授权。
+    ModelEntry {
+        id: "stable-audio-3-small-music-q8-0",
+        name: "Stable Audio 3 Small Music · Q8_0",
+        feature: "compose",
+        license: "LicenseRef-Stability-Community",
+        dir: Some("stable-audio-3-small-music"),
+        bundled: false,
+        files: &[
+            ac_gguf!("audio-cpp/audio.cpp-gguf", "dac3915042a8ddfbb79f87b108214fda57e4b753", "0c07af9588b55dadbe3c6dd970b059367d4db5e2", "Stable-Audio-3-Small-Music-GGUF/stable-audio-3-small-music-q8_0.gguf", "stable-audio-3-small-music-q8_0.gguf", 1683576608, "a6d9176e11b857409b28cf5a69f4fefd8f3e61907b3b10d867f1f4c0a7eb9418"),
+        ],
+    },
+    ModelEntry {
+        id: "stable-audio-3-small-music-f16",
+        name: "Stable Audio 3 Small Music · F16",
+        feature: "compose",
+        license: "LicenseRef-Stability-Community",
+        dir: Some("stable-audio-3-small-music"),
+        bundled: false,
+        files: &[
+            ac_gguf!("audio-cpp/audio.cpp-gguf", "dac3915042a8ddfbb79f87b108214fda57e4b753", "0c07af9588b55dadbe3c6dd970b059367d4db5e2", "Stable-Audio-3-Small-Music-GGUF/stable-audio-3-small-music-f16.gguf", "stable-audio-3-small-music-f16.gguf", 2358473088, "560ea1505deadf6c37689b672bda13be6cfbc6e996eaf574cac7f546347e3754"),
+        ],
+    },
+    ModelEntry {
+        id: "stable-audio-3-small-sfx-q8-0",
+        name: "Stable Audio 3 Small SFX · Q8_0",
+        feature: "compose",
+        license: "LicenseRef-Stability-Community",
+        dir: Some("stable-audio-3-small-sfx"),
+        bundled: false,
+        files: &[
+            ac_gguf!("audio-cpp/audio.cpp-gguf", "dac3915042a8ddfbb79f87b108214fda57e4b753", "0c07af9588b55dadbe3c6dd970b059367d4db5e2", "Stable-Audio-3-Small-SFX-GGUF/stable-audio-3-small-sfx-q8_0.gguf", "stable-audio-3-small-sfx-q8_0.gguf", 1683576512, "bfe435d2c5841868a7025433929ee250e51e491be369a279f341221539c71841"),
+        ],
+    },
+    ModelEntry {
+        id: "stable-audio-3-small-sfx-f16",
+        name: "Stable Audio 3 Small SFX · F16",
+        feature: "compose",
+        license: "LicenseRef-Stability-Community",
+        dir: Some("stable-audio-3-small-sfx"),
+        bundled: false,
+        files: &[
+            ac_gguf!("audio-cpp/audio.cpp-gguf", "dac3915042a8ddfbb79f87b108214fda57e4b753", "0c07af9588b55dadbe3c6dd970b059367d4db5e2", "Stable-Audio-3-Small-SFX-GGUF/stable-audio-3-small-sfx-f16.gguf", "stable-audio-3-small-sfx-f16.gguf", 2358472992, "0ecda5dbf3b4107eb63678535b387e6e53289b622db2164f17ff13f9d0eb19a9"),
+        ],
+    },
+    ModelEntry {
+        id: "stable-audio-3-medium-q8-0",
+        name: "Stable Audio 3 Medium · Q8_0",
+        feature: "compose",
+        license: "LicenseRef-Stability-Community",
+        dir: Some("stable-audio-3-medium"),
+        bundled: false,
+        files: &[
+            ac_gguf!("audio-cpp/audio.cpp-gguf", "dac3915042a8ddfbb79f87b108214fda57e4b753", "0c07af9588b55dadbe3c6dd970b059367d4db5e2", "Stable-Audio-3-Medium-GGUF/stable-audio-3-medium-q8_0.gguf", "stable-audio-3-medium-q8_0.gguf", 3582601408, "d239eba564bd049b6fc0b103ee51cf179dc1a836ac7904c0d50088c6d45018a3"),
+        ],
+    },
+    ModelEntry {
+        id: "stable-audio-3-medium-f16",
+        name: "Stable Audio 3 Medium · F16",
+        feature: "compose",
+        license: "LicenseRef-Stability-Community",
+        dir: Some("stable-audio-3-medium"),
+        bundled: false,
+        files: &[
+            ac_gguf!("audio-cpp/audio.cpp-gguf", "dac3915042a8ddfbb79f87b108214fda57e4b753", "0c07af9588b55dadbe3c6dd970b059367d4db5e2", "Stable-Audio-3-Medium-GGUF/stable-audio-3-medium-f16.gguf", "stable-audio-3-medium-f16.gguf", 5834365856, "539df1f5794242c01152894f00e3454182f8974e07952f72417786c08ff33dcc"),
+        ],
+    },
+    // Magenta RealTime 2：文本风格提示或参考音频 → 48 kHz 器乐；权重 CC-BY-4.0。
+    // 同一请求在 offline / streaming 下产出相同波形，这里只走 offline。
+    ModelEntry {
+        id: "magenta-rt2-small-q8-0",
+        name: "Magenta RealTime 2 Small · Q8_0",
+        feature: "compose",
+        license: "CC-BY-4.0",
+        dir: Some("magenta-rt2-small"),
+        bundled: false,
+        files: &[
+            ac_gguf!("audio-cpp/Magenta-RealTime-2-GGUF", "16ebc99233e394fdb673ca1de94f1c81b560b5a0", "d5cf2de4d9eb1cc8a225c9ecde2d59f2c9cc4c5c", "magenta-rt2-small-q8_0.gguf", "magenta-rt2-small-q8_0.gguf", 1326277984, "0b09d7a32bbb0e389fc204dd7be996a5c908699db34fbf0b3eb42f27ae2d3d99"),
+        ],
+    },
+    ModelEntry {
+        id: "magenta-rt2-small-f16",
+        name: "Magenta RealTime 2 Small · F16",
+        feature: "compose",
+        license: "CC-BY-4.0",
+        dir: Some("magenta-rt2-small"),
+        bundled: false,
+        files: &[
+            ac_gguf!("audio-cpp/Magenta-RealTime-2-GGUF", "16ebc99233e394fdb673ca1de94f1c81b560b5a0", "d5cf2de4d9eb1cc8a225c9ecde2d59f2c9cc4c5c", "magenta-rt2-small-f16.gguf", "magenta-rt2-small-f16.gguf", 1529647616, "8120598d1922f2fce13015947008776c4ba0d50f1871ccd0775246a378a68bda"),
+        ],
+    },
+    ModelEntry {
+        id: "magenta-rt2-base-q8-0",
+        name: "Magenta RealTime 2 Base · Q8_0",
+        feature: "compose",
+        license: "CC-BY-4.0",
+        dir: Some("magenta-rt2-base"),
+        bundled: false,
+        files: &[
+            ac_gguf!("audio-cpp/Magenta-RealTime-2-GGUF", "16ebc99233e394fdb673ca1de94f1c81b560b5a0", "d5cf2de4d9eb1cc8a225c9ecde2d59f2c9cc4c5c", "magenta-rt2-base-q8_0.gguf", "magenta-rt2-base-q8_0.gguf", 3665006528, "4b4068b02a2cabd31a3731f3f0730fbdf983f4fc8113f0e23a43ee7efca80db3"),
+        ],
+    },
+    ModelEntry {
+        id: "magenta-rt2-base-f16",
+        name: "Magenta RealTime 2 Base · F16",
+        feature: "compose",
+        license: "CC-BY-4.0",
+        dir: Some("magenta-rt2-base"),
+        bundled: false,
+        files: &[
+            ac_gguf!("audio-cpp/Magenta-RealTime-2-GGUF", "16ebc99233e394fdb673ca1de94f1c81b560b5a0", "d5cf2de4d9eb1cc8a225c9ecde2d59f2c9cc4c5c", "magenta-rt2-base-f16.gguf", "magenta-rt2-base-f16.gguf", 5885022848, "b1daae5d6da8742fed1f9e8dd5bcd0213dc2111058975c3dc902a8105e9687c1"),
+        ],
+    },
+    // MuLaCover：歌词 + 风格 tags + （参考音频 **或** 旋律/和弦 MIDI）→ 翻唱。
+    // 上游权重与产出都限定非商业（MODEL_LICENSE），别和 YuE2 的「个人创作者可用」混为一谈。
+    ModelEntry {
+        id: "mulacover-q8-0",
+        name: "MuLaCover · Q8_0（翻唱：参考音频 / MIDI）",
+        feature: "compose",
+        license: "LicenseRef-MuLaCover-NC",
+        dir: Some("mulacover"),
+        bundled: false,
+        files: &[
+            ac_gguf!("audio-cpp/audio.cpp-gguf", "dac3915042a8ddfbb79f87b108214fda57e4b753", "0c07af9588b55dadbe3c6dd970b059367d4db5e2", "MuLaCover-GGUF/mulacover-q8_0.gguf", "mulacover-q8_0.gguf", 8220378496, "5daca50ce959c63dcfef3be1e3a7cd855eee753a91cab1a3475da1af781e4518"),
+        ],
+    },
+    ModelEntry {
+        id: "mulacover-f16",
+        name: "MuLaCover · F16",
+        feature: "compose",
+        license: "LicenseRef-MuLaCover-NC",
+        dir: Some("mulacover"),
+        bundled: false,
+        files: &[
+            ac_gguf!("audio-cpp/audio.cpp-gguf", "dac3915042a8ddfbb79f87b108214fda57e4b753", "0c07af9588b55dadbe3c6dd970b059367d4db5e2", "MuLaCover-GGUF/mulacover-f16.gguf", "mulacover-f16.gguf", 13380996416, "5a73ce63ab2c4b8a9bd606d40ccf83f95ed68ecc8ac2c6210e45cf2dc56e3b57"),
+        ],
+    },
+
     // ---- SheetSage2（听音记谱）：YuE2「翻唱」的前置——录音 → ABC 谱 ----
     //
     // 只有 original-dtype 一档：官方文档明说 **Q8 不支持**。一个 2.5 GB 的 GGUF 自包含
@@ -1057,18 +1323,28 @@ pub fn by_id(id: &str) -> Option<&'static ModelEntry> {
     CATALOG.iter().find(|m| m.id == id)
 }
 
-/// 写歌权重属于哪个 audio.cpp **家族**（`yue2` / `ace_step`）；不是写歌模型返回 `None`。
+/// 写歌权重属于哪个 audio.cpp **家族**；不是写歌模型返回 `None`。
 ///
 /// 家族决定三件事：引擎配置里的 `family` 字段、`/v1/tasks/run` 请求体的形状
-/// （YuE2 走「谱 → 语义码 → 音频」，ACE-Step 走 `text2music`）、以及界面上能开哪几个
-/// 开关（YuE2 有谱面 / 续写 / 翻唱，ACE-Step 只有「描述 + 歌词」）。
+/// （YuE2 走「谱 → 语义码 → 音频」，ACE-Step 走 `text2music`，HeartMuLa 走「歌词 + tags」，
+/// MiniMax Music 3 走「caption + 歌词」，Stable Audio 走「文本 → 音乐 / 音效」，
+/// Magenta RealTime 2 走「风格提示 → 器乐」，MuLaCover 走「歌词 + 参考音频 / MIDI」），
+/// 以及界面上能开哪几个开关（只有 YuE2 有谱面 / 语义码续写 / 翻唱）。
 ///
 /// 按 **id 前缀**判定：同一家族再加一档量化不用改这里，加新家族才需要动。
 pub fn compose_family(entry: &ModelEntry) -> Option<&'static str> {
     if entry.feature != "compose" {
         return None;
     }
-    const FAMILIES: &[(&str, &str)] = &[("yue2-", "yue2"), ("ace-step-", "ace_step")];
+    const FAMILIES: &[(&str, &str)] = &[
+        ("yue2-", "yue2"),
+        ("ace-step-", "ace_step"),
+        ("heartmula-", "heartmula"),
+        ("minimax-music3-", "minimax_music3"),
+        ("stable-audio-3-", "stable_audio"),
+        ("magenta-rt2-", "magenta_realtime_2"),
+        ("mulacover-", "mulacover"),
+    ];
     FAMILIES
         .iter()
         .find(|(prefix, _)| entry.id.starts_with(prefix))
@@ -1167,6 +1443,40 @@ mod tests {
     /// 钉到 commit 之后，同样的 URL 永远返回同一份字节。
     ///
     /// 改清单后如果这条挂了，跑 `node tools/pin-models.mjs --write` 重新钉。
+
+    /// MiniMax Music 3 是多组件包：清单里的落地名必须保留 `config/` 与 `tokenizer/` 子目录。
+    ///
+    /// 拍平到根目录时引擎会在启动阶段直接退出（`missing MiniMax Music 3 tokenizer file:
+    /// <dir>/tokenizer/tokenizer.json`），而下载器本身是按 `filename` 原样落盘的——
+    /// 所以这条约束只能钉在清单上。
+    #[test]
+    fn minimax_package_keeps_the_subdirectories_the_engine_expects() {
+        let entry = by_id("minimax-music3-q4-0").expect("缺 MiniMax Music 3 条目");
+        let names: Vec<&str> = entry.files.iter().map(|f| f.filename).collect();
+        for required in [
+            "config.json",
+            "config/language_model.json",
+            "config/rvq_depth_decoder.json",
+            "config/condition_encoder.json",
+            "config/transformer.json",
+            "config/vocoder.json",
+            "tokenizer/tokenizer.json",
+            "tokenizer/tokenizer_config.json",
+            "language_model_q4_0.gguf",
+            "transformer_q4_0.gguf",
+            "rvq_depth_decoder_q8_0.gguf",
+            "condition_encoder.gguf",
+            "vocoder.gguf",
+        ] {
+            assert!(names.contains(&required), "缺 {required}：{names:?}");
+        }
+        // sidecar 不能被拍平：引擎按包内相对路径找它们。
+        assert!(
+            !names.contains(&"language_model.json") && !names.contains(&"tokenizer.json"),
+            "sidecar 被拍平了：{names:?}"
+        );
+    }
+
     #[test]
     fn every_source_is_pinned_to_a_commit() {
         fn revision_of(url: &str) -> Option<&str> {
