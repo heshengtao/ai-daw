@@ -502,14 +502,16 @@ async function splitAt(clientX: number, track: Track, clip: Clip): Promise<void>
 }
 
 function onClipPointerDown(e: PointerEvent, track: Track, clip: Clip): void {
-  if (e.button !== 0) return;
-  e.stopPropagation();
-
-  // 橡皮模式：按下先不删，拖动可框选批量删；原地点击松手才删这一个。
-  if (layout.tool === "eraser") {
-    startErase(e, { track: track.id, clip: clip.id });
+  // 右键：框选模式起一个删除框（拖出去批量删，原地松手只删这一块）；便捷模式的删除走菜单事件。
+  if (e.button === 2) {
+    if (layout.tool === "marquee") {
+      e.stopPropagation();
+      startErase(e, { track: track.id, clip: clip.id });
+    }
     return;
   }
+  if (e.button !== 0) return;
+  e.stopPropagation();
 
   // 分隔模式：点片段即在该拍切开，不启动拖动。
   if (layout.tool === "split") {
@@ -561,7 +563,7 @@ function onResizePointerDown(
   clip: Clip,
   edge: "left" | "right",
 ): void {
-  if (e.button !== 0 || layout.tool === "eraser") return;
+  if (e.button !== 0 || layout.tool === "split") return;
   e.stopPropagation();
   selection.selectClip(track.id, clip.id);
   capturePointer(e.currentTarget, e.pointerId);
@@ -587,18 +589,18 @@ function onResizePointerDown(
 
 /** 空白处按下：Shift/Alt 或「框选模式」→ 框选；否则左键拖拽创建片段。 */
 function onLanePointerDown(e: PointerEvent, track: Track): void {
-  if (e.button !== 0) return;
-  // 分隔模式只对片段生效；橡皮模式可以在空白处起手，拖出一块删除区域。
-  if (layout.tool === "split") return;
-  if (layout.tool === "eraser") {
-    if ((e.target as HTMLElement).closest(".clip")) return;
-    startErase(e, null);
+  // 右键：只有框选模式有含义——起一个删除框。
+  if (e.button === 2) {
+    if (layout.tool === "marquee") startErase(e, null);
     return;
   }
+  if (e.button !== 0) return;
+  // 分隔模式只对片段生效。
+  if (layout.tool === "split") return;
   const beat = Math.max(0, snapDelta(beatAt(e.clientX)));
 
   // 顶栏的鼠标模式决定左键的默认含义；Shift/Alt 随时可以临时切到框选。
-  if (e.shiftKey || e.altKey || layout.tool === "select") {
+  if (e.shiftKey || e.altKey || layout.tool === "marquee") {
     capturePointer(e.currentTarget, e.pointerId);
     mode.value = "marquee";
     marquee.x1 = marquee.x2 = e.clientX;
@@ -1176,19 +1178,30 @@ function buildMidiClipMenu(
   return menuResult(items, actions);
 }
 
-/** 右键空白处：AI 生成优先，其次才是落片段 / 粘贴 / 调音台。 */
+/** 右键空白处：AI 生成优先，其次才是落片段 / 粘贴 / 调音台。便捷 / 框选模式下右键不是菜单。 */
 function onLaneContextMenu(e: MouseEvent): void {
   e.preventDefault();
+  if (layout.tool === "quick" || layout.tool === "marquee") return;
   if ((e.target as HTMLElement).closest(".clip")) return;
   const track = tracks.value[laneIndexAt(e.clientY)] ?? selection.track ?? null;
   const beat = Math.max(0, timeline.snapBeats(beatAt(e.clientX)));
   ctxMenu.value = { x: e.clientX, y: e.clientY, ...buildLaneMenu(track, beat) };
 }
 
-/** 右键片段：音频块走翻唱 / 音频处理，MIDI 块走歌声合成 / 旋律翻唱。 */
+/** 右键片段：音频块走翻唱 / 音频处理，MIDI 块走歌声合成 / 旋律翻唱；便捷模式右键 = 直接删除。 */
 function onClipContextMenu(e: MouseEvent, track: Track, clip: Clip): void {
   e.preventDefault();
   e.stopPropagation();
+  if (layout.tool === "marquee") return;
+  if (layout.tool === "quick") {
+    const wasSelected = selection.isClipSelected(track.id, clip.id);
+    if (!wasSelected) selection.selectClip(track.id, clip.id);
+    const targets = wasSelected
+      ? selection.clipRefs.map((r) => ({ track: r.track, clip: r.clip }))
+      : [{ track: track.id, clip: clip.id }];
+    void deleteClips(targets);
+    return;
+  }
   const wasSelected = selection.isClipSelected(track.id, clip.id);
   if (!wasSelected) selection.selectClip(track.id, clip.id);
   const targets = wasSelected
@@ -1719,7 +1732,7 @@ onUnmounted(() => {
         ref="lanesEl"
         class="lanes"
         data-tour="timeline"
-        :class="{ 'eraser-mode': layout.tool === 'eraser' }"
+        :class="{ 'quick-mode': layout.tool === 'quick' }"
         :style="timeline.widthStyle"
         @contextmenu="onLaneContextMenu"
       >
@@ -1770,7 +1783,7 @@ onUnmounted(() => {
                 dragging: moveDrag?.base.some((b) => b.clip === clip.id),
                 selected: isSelected(clip, track.id),
                 'split-cursor': layout.tool === 'split',
-                'erase-cursor': layout.tool === 'eraser',
+                'erase-cursor': layout.tool === 'quick',
               }"
               :style="clipStyle(clip, ti)"
               :data-track="track.id"
@@ -1959,7 +1972,7 @@ onUnmounted(() => {
   cursor: crosshair;
 }
 /* 橡皮模式：空白处也能拖出删除框 */
-.lanes.eraser-mode .lane {
+.lanes.quick-mode .lane {
   cursor: cell;
 }
 .lane.selected {

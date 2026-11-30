@@ -8,7 +8,7 @@
  *
  * 播放范围的三种手势（都落在标尺上）：
  * 1. **框选模式下直接拖动** → 划出范围（松手即生效，并自动打开循环）。鼠标模式在顶栏
- *    三段按钮里切（`layout.tool === "select"`），**不再需要按 Shift**；原地点击
+ *    三段按钮里切（`layout.tool === "marquee"`），**不再需要按 Shift**；原地点击
  *    （移动不超过 3px）不算划范围，按定位播放头处理。
  * 2. 拖动范围**两端标记** → 改起点 / 终点；
  * 3. **右键范围** → 取消（回到「整首循环」）。
@@ -94,7 +94,7 @@ const rangeHint = computed(() => i18n.t("transport.rangeHint", { bars: rangeLabe
 const rulerTitle = computed(() =>
   transport.hasLoopRange
     ? undefined
-    : layout.tool === "select"
+    : layout.tool === "marquee"
       ? i18n.t("transport.rangeCreate")
       : i18n.t("transport.seek"),
 );
@@ -127,7 +127,7 @@ const keyframes = computed(() => project.project?.transport.keyframes ?? []);
 function onPointerDown(e: PointerEvent): void {
   if (e.button !== 0) return;
   capturePointer(e.currentTarget, e.pointerId);
-  if (layout.tool === "select") {
+  if (layout.tool === "marquee") {
     // 框选模式：按下先记着——拖动（跨过 3px 阈值）划范围，原地松手按点击定位播放头。
     // 不立刻写范围：用户可能只是想点一下，原来的范围应当原样留着。
     pending.value = { x: e.clientX, beat: timeline.snapBeats(rawBeatAt(e.clientX)) };

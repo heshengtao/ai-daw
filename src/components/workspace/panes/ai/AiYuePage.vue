@@ -18,11 +18,12 @@
  *
  * 翻唱里「转谱」不是一步：主按钮点下去自动转，转完自动唱。谱面只是中间产物，
  * 收在「进阶」里——只有想改音符的人才需要看见它。 */
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { ArrowLeftIcon } from "@heroicons/vue/24/outline";
 import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
 import EngineSetupDialog from "@/components/common/EngineSetupDialog.vue";
 import SetupDialog from "@/components/common/SetupDialog.vue";
+import Md3Chip from "@/components/common/Md3Chip.vue";
 import Md3Segmented from "@/components/common/Md3Segmented.vue";
 import Md3Select from "@/components/common/Md3Select.vue";
 import Md3Switch from "@/components/common/Md3Switch.vue";
@@ -35,7 +36,7 @@ import type {
   YueComposeArgs,
   YueSampling,
 } from "@/api/types";
-import { pickAudioToOpen, pickLoraFile } from "@/api/dialogs";
+import { pickAudioToOpen, pickLoraFile, pickMidiToOpen } from "@/api/dialogs";
 import { yueContinuable, yueImportAbc, yueMidiAbc, yueRecord, yueScore } from "@/api/tauri";
 import { useModelChoice } from "@/composables/useModelChoice";
 import { useModelDownloadPrompt } from "@/composables/useModelDownloadPrompt";
@@ -67,6 +68,32 @@ const i18n = useI18n();
 
 const style = ref("");
 const lyrics = ref("");
+
+/**
+ * 结构标签：和灵感面板（`InspireComposer`）保持**同一套、同一顺序**——
+ * 前奏 → 主歌 → 副歌 → 桥段 → 纯音乐 → 尾奏。两个入口的写法必须能互相粘贴。
+ */
+const SECTION_TAGS = ["[Intro]", "[Verse]", "[Chorus]", "[Bridge]", "[Instrumental]", "[Outro]"];
+const lyricsEl = ref<HTMLTextAreaElement | null>(null);
+
+/** 在光标处插入结构标签（独占一行）；不吞掉已经写好的词。 */
+function insertLyricTag(tag: string): void {
+  const el = lyricsEl.value;
+  const value = lyrics.value;
+  const start = el?.selectionStart ?? value.length;
+  const end = el?.selectionEnd ?? value.length;
+  const before = value.slice(0, start);
+  const after = value.slice(end);
+  const lead = before && !before.endsWith("\n") ? "\n" : "";
+  const insert = `${lead}${tag}\n`;
+  lyrics.value = `${before}${insert}${after}`;
+  const caret = before.length + insert.length;
+  // 先等 v-model 把新值写进 DOM，再挪光标：太早设 `selectionStart` 会被旧长度夹住。
+  void nextTick(() => {
+    el?.focus();
+    el?.setSelectionRange(caret, caret);
+  });
+}
 const abc = ref("");
 const duration = ref(120);
 const steps = ref(32);
@@ -104,6 +131,56 @@ const chosenModel = yueChoice.current;
 const family = computed(() => chosenModel.value?.family || "yue2");
 /** 谱面 / 续写 / 翻唱 / LoRA 都是 YuE2 专有的：别的家族一律不显示，免得点出一堆必然失败的操作。 */
 const isYue2 = computed(() => family.value === "yue2");
+
+/** 吃参考音频的家族：Stable Audio（init-audio）、Magenta（风格参考）、MuLaCover（参考翻唱）。 */
+const needsReferenceAudio = computed(() =>
+  ["stable_audio", "magenta_realtime_2", "mulacover"].includes(family.value),
+);
+/** MuLaCover 还有第二条路：旋律 + 和弦 MIDI（与参考音频互斥，后端会挡）。 */
+const isMulacover = computed(() => family.value === "mulacover");
+
+/**
+ * 参考音频 / MIDI 的**路径**。
+ *
+ * 只存在本页（不进工程、不进撤销栈）：引擎要的是服务器本地文件路径，音频本体由它自己读。
+ * 换家族就清空——把 YuE2 的参考音频带到 Stable Audio 上是不小心的噪声。
+ */
+const refAudio = ref("");
+const melodyMidi = ref("");
+const chordMidi = ref("");
+
+async function pickReferenceAudio(): Promise<void> {
+  const path = await pickAudioToOpen();
+  if (path) {
+    refAudio.value = path;
+    // 音频与 MIDI 互斥：选了音频就把 MIDI 清掉，别让后端报「只留一个」。
+    melodyMidi.value = "";
+    chordMidi.value = "";
+  }
+}
+
+async function pickMelodyMidi(): Promise<void> {
+  const path = await pickMidiToOpen();
+  if (path) {
+    melodyMidi.value = path;
+    refAudio.value = "";
+  }
+}
+
+async function pickChordMidi(): Promise<void> {
+  const path = await pickMidiToOpen();
+  if (path) {
+    chordMidi.value = path;
+    refAudio.value = "";
+  }
+}
+
+/** 清掉参考音频 / MIDI（换家族、或想改回「纯文字」时用）。 */
+function clearAudioInputs(): void {
+  refAudio.value = "";
+  melodyMidi.value = "";
+  chordMidi.value = "";
+}
 
 // ---- audio.cpp 引擎后端（与「设置 → AI」同一份清单） ----
 const enginePacks = computed(() => runtimes.items.filter((r) => r.group === "audiocpp"));
@@ -304,6 +381,9 @@ watch(
   },
   { immediate: true },
 );
+
+// 换家族 = 换输入契约：上一家的参考音频 / MIDI 不能顺延到下一家（后端也会拒）。
+watch(family, () => clearAudioInputs());
 
 /**
  * 进阶：要不要让模型先写谱（`cot`）。
@@ -973,6 +1053,11 @@ function composeArgs(): YueComposeArgs {
     semantic_sampling: knobsToArgs(semanticKnobs.value) ?? null,
     cfg_scale: cfg.value < 0 ? undefined : cfg.value,
     model: modelId.value || null,
+    // 吃音频的三家：参考音频只对本家族有意义；别的家族发过去引擎也不读。
+    audio: needsReferenceAudio.value && refAudio.value ? refAudio.value : null,
+    // MuLaCover 的 MIDI 路线（两条都要；与参考音频互斥，后端会拒绝同时给）。
+    melody_file: isMulacover.value && melodyMidi.value ? melodyMidi.value : null,
+    chord_file: isMulacover.value && chordMidi.value ? chordMidi.value : null,
     // 续写：新片段接在被续写的**那条轨道**上（后端按它的最后一个音频片段定位）；
     // 普通生成才是「插到当前选中轨道下面」。
     after_track: extending ? Number(continueTrackId.value) : (selection.trackId ?? null),
@@ -1549,13 +1634,82 @@ watch(
         </label>
         <label class="m3-field">
           <span class="m3-field-label">{{ i18n.t("yue.lyrics") }}</span>
+          <!-- 结构标签：点一下在光标处插入独占一行（与灵感面板同一套、同一顺序） -->
+          <div class="tag-row">
+            <Md3Chip
+              v-for="tag in SECTION_TAGS"
+              :key="tag"
+              size="sm"
+              variant="assist"
+              :disabled="yue.busy"
+              @click="insertLyricTag(tag)"
+            >
+              {{ tag }}
+            </Md3Chip>
+          </div>
           <textarea
+            ref="lyricsEl"
             v-model="lyrics"
             class="m3-textarea"
             spellcheck="false"
             :placeholder="i18n.t('yue.lyricsHint')"
           />
         </label>
+      </div>
+
+      <!-- 参考音频 / MIDI：只有吃音频的家族才显示（其余家族发过去引擎也不读）。 -->
+      <div v-if="needsReferenceAudio" class="m3-fields single">
+        <div class="m3-field block">
+          <span class="m3-field-label">{{ i18n.t("yue.coverAudio") }}</span>
+          <div class="m3-row">
+            <div class="m3-row-main">
+              <span class="m3-row-sub">{{ refAudio || i18n.t("yue.coverFileHint") }}</span>
+            </div>
+            <div class="m3-row-control">
+              <button
+                class="m3-btn text"
+                type="button"
+                :disabled="yue.busy"
+                @click="pickReferenceAudio"
+              >
+                {{ i18n.t("yue.coverPick") }}
+              </button>
+            </div>
+          </div>
+        </div>
+        <template v-if="isMulacover">
+          <div class="m3-field block">
+            <span class="m3-field-label">{{ i18n.t("yue.melodyMidi") }}</span>
+            <div class="m3-row">
+              <div class="m3-row-main">
+                <span class="m3-row-sub">{{ melodyMidi || i18n.t("yue.midiFileHint") }}</span>
+              </div>
+              <div class="m3-row-control">
+                <button class="m3-btn text" type="button" :disabled="yue.busy" @click="pickMelodyMidi">
+                  {{ i18n.t("yue.coverPick") }}
+                </button>
+              </div>
+            </div>
+          </div>
+          <div class="m3-field block">
+            <span class="m3-field-label">{{ i18n.t("yue.chordMidi") }}</span>
+            <div class="m3-row">
+              <div class="m3-row-main">
+                <span class="m3-row-sub">{{ chordMidi || i18n.t("yue.midiFileHint") }}</span>
+              </div>
+              <div class="m3-row-control">
+                <button class="m3-btn text" type="button" :disabled="yue.busy" @click="pickChordMidi">
+                  {{ i18n.t("yue.coverPick") }}
+                </button>
+              </div>
+            </div>
+          </div>
+          <p v-if="refAudio || melodyMidi || chordMidi" class="m3-hint">
+            <button class="m3-btn text" type="button" @click="clearAudioInputs">
+              {{ i18n.t("common.remove") }}
+            </button>
+          </p>
+        </template>
       </div>
 
       <!-- 续写：选一首在这里生成的曲子往下接（只有 YuE2 有语义码；翻唱有自己的流程，不混进来）。 -->
@@ -1974,6 +2128,17 @@ watch(
 /* 侧栏只有 ~330 px：多行字段单列；数值控件统一 64px，和时长右边对齐。 */
 .yue-page .single {
   grid-template-columns: minmax(0, 1fr);
+}
+/* 歌词上方的结构标签：一行放不下就换行（侧栏窄，六个标签基本会折成两行）。 */
+.yue-page .tag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 2px 0 6px;
+}
+.yue-page .tag-row :deep(.m3-chip),
+.yue-page .tag-row span {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 .yue-page .block {
   padding: 8px 0;

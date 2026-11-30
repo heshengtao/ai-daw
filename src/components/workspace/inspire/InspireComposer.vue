@@ -111,7 +111,13 @@ function removeInstrumentalIntent(): void {
     .trim();
 }
 /** 歌词里可插入的结构标签（与 YuE2 / 云端服务都认的那套一致）。 */
-const SECTION_TAGS = ["[Verse]", "[Chorus]", "[Bridge]", "[Outro]"];
+/**
+ * 结构标签：按**歌曲结构顺序**排（前奏 → 主歌 → 副歌 → 桥段 → 纯音乐 → 尾奏）。
+ *
+ * 顺序本身就是说明书：用户从左往右点一遍，得到的就是一首歌的正常骨架。`[Instrumental]`
+ * 单独列出来，给「这一段没有唱、只有伴奏」的段落用（也方便不想开纯音乐开关时只做一段）。
+ */
+const SECTION_TAGS = ["[Intro]", "[Verse]", "[Chorus]", "[Bridge]", "[Instrumental]", "[Outro]"];
 
 /** 草稿：切走再回来不该从零开始（与「设置页」那种一次性表单不同，这里是长期在用的工作台）。 */
 const DRAFT_KEY = "ai-daw-inspire-draft";
@@ -524,23 +530,26 @@ onUnmounted(() => {
         <p class="hint">{{ i18n.t("inspire.styleHint") }}</p>
       </label>
 
-      <!-- 进阶：歌词 + 结构标签 -->
+      <!-- 结构标签：简单 / 进阶**都**显示（都可插入；纯音乐模式下没有歌词框，就不显示）。
+           点一下在光标处插入独占一行，不吞掉已经写好的词。 -->
+      <div v-if="advanced || !instrumental" class="tags section-tags">
+        <Md3Chip
+          v-for="tag in SECTION_TAGS"
+          :key="tag"
+          size="sm"
+          variant="assist"
+          :disabled="inspire.crafting || instrumental"
+          @click="insertTag(tag)"
+        >
+          {{ tag }}
+        </Md3Chip>
+      </div>
+
+      <!-- 进阶：歌词（结构标签在上面那一排，两档共用） -->
       <section v-if="advanced" class="field">
         <div class="field-head">
           <span class="field-label">{{ i18n.t("inspire.lyrics") }}</span>
           <span class="field-sub">{{ i18n.t("inspire.lyricsHint") }}</span>
-        </div>
-        <div class="tags">
-          <Md3Chip
-            v-for="tag in SECTION_TAGS"
-            :key="tag"
-            size="sm"
-            variant="assist"
-            :disabled="inspire.crafting"
-            @click="insertTag(tag)"
-          >
-            {{ tag }}
-          </Md3Chip>
         </div>
         <textarea
           ref="lyricsEl"
@@ -561,6 +570,7 @@ onUnmounted(() => {
           <span class="field-sub">{{ i18n.t("inspire.lyricsOptional") }}</span>
         </div>
         <textarea
+          ref="lyricsEl"
           v-model="lyrics"
           class="m3-textarea lyrics-input simple-lyrics"
           spellcheck="false"
@@ -788,6 +798,13 @@ onUnmounted(() => {
 /* 风格芯片：一行放不下就换行，横向不滚（面板只有 400 多 px）。 */
 .preset-tags {
   margin-bottom: 2px;
+}
+/* 结构标签：六个按歌曲顺序排，同样换行；离歌词框近一点，看得出是「插进下面这块」的。 */
+.section-tags {
+  margin: 2px 0 6px;
+}
+.section-tags .tag {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
 }
 .tag {
   height: 24px;

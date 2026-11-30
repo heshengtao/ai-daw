@@ -9,14 +9,15 @@
  * 两边的网格线逐像素对齐。顶部还有一条可点击的标尺，点击 / 拖动即定位播放头。
  *
  * 交互（一次拖拽只提交一次，因此只产生一条撤销记录）：
- * - 空白处左键拖动 → 画出等长的新音符（纵向锁定在按下时的音高行）；
+ * - 绘制模式（默认）：空白处左键拖动 → 画出等长的新音符；右键 → 复制 / 剪切 / 粘贴 / 删除菜单；
+ * - 便捷模式：左键与绘制完全一致；**右键直接删掉指针下的音符**（选中多个时删整组），不出菜单；
+ * - 框选模式：左键拖动 → 框选多个；**右键拖动 → 画出红色删除框，松手即批量删除**；
  * - 拖动音符本体 → 同时改音高与起点；多选时整组一起移动；
  * - 拖动音符右边缘 → 改时长（音符上**没有**删除按钮，删除走右键或 Delete）；
  * - 左键点击音符 → 选中；Ctrl/Cmd+点击 → 加入 / 移出选择；
- * - Shift/Alt + 左键拖动 → 框选（顶栏的鼠标模式也能切换默认左键行为）；
- * - 分隔模式（顶栏 / 快捷键 3）：左键点击 → 在该拍把当前片段切成两段（razor）；
- * - 歌词模式（顶栏 / 快捷键 4）：点音符 → 就地输入歌词，Enter 提交并跳到下一个音；
- * - 右键点击音符 / 空白 → 复制 / 剪切 / 粘贴 / 删除菜单；
+ * - Shift/Alt + 左键拖动 → 临时框选（任何模式下都可用）；
+ * - 分隔模式（快捷键 4）：左键点击 → 在该拍把当前片段切成两段（razor）；
+ * - 歌词模式（快捷键 5）：点音符 → 就地输入歌词，Enter 提交并跳到下一个音；
  * - Ctrl/Cmd + 滚轮 → 缩放（锚点在指针下，两个视图同步）。
  */
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
@@ -508,14 +509,17 @@ async function splitCurrentAt(clientX: number, clientY: number): Promise<void> {
 }
 
 function onNotePointerDown(e: PointerEvent, index: number): void {
-  if (e.button !== 0) return;
-  e.stopPropagation();
-
-  // 橡皮模式：按下先不删，拖动可框选批量删；原地点击松手才删这一个。
-  if (layout.tool === "eraser") {
-    startErase(e, index);
+  // 右键：便捷模式交给 contextmenu 直接删；框选模式在这里起一个「删除框」——
+  // 拖出去就批量删框里的音符，原地松手只删指针下这一个。
+  if (e.button === 2) {
+    if (layout.tool === "marquee") {
+      e.stopPropagation();
+      startErase(e, index);
+    }
     return;
   }
+  if (e.button !== 0) return;
+  e.stopPropagation();
 
   // 歌词模式：点音符 → 就地输入；不进入拖动。
   if (layout.tool === "lyric") {
@@ -552,7 +556,7 @@ function onNotePointerDown(e: PointerEvent, index: number): void {
 }
 
 function onResizePointerDown(e: PointerEvent, index: number, note: Note): void {
-  if (e.button !== 0 || layout.tool === "lyric" || layout.tool === "eraser") return;
+  if (e.button !== 0 || layout.tool === "lyric") return;
   e.stopPropagation();
   selection.selectNote(index);
   capturePointer(e.currentTarget, e.pointerId);
@@ -561,18 +565,19 @@ function onResizePointerDown(e: PointerEvent, index: number, note: Note): void {
   mode.value = "resize";
 }
 
-/** 卷帘空白处按下：右键 → 框选删除；Shift/Alt 或「框选模式」→ 框选；否则左键拖拽创建音符。 */
+/** 卷帘空白处按下：右键在框选模式 = 框选删除；Shift/Alt 或「框选模式」→ 框选；否则左键拖拽创建音符。 */
 function onRollPointerDown(e: PointerEvent): void {
   const c = clip.value;
   const t = trackId.value;
   if (!c || t === null) return;
-  if (e.button !== 0) return;
 
-  // 橡皮模式：空白处也能起手，拖出一块删除区域。
-  if (layout.tool === "eraser") {
-    startErase(e, null);
+  // 右键：只有框选模式有含义——起一个删除框（拖出去批量删，原地松手什么也不删）。
+  // 便捷模式的右键删除由音符自己的 contextmenu 处理，绘制模式右键仍是菜单。
+  if (e.button === 2) {
+    if (layout.tool === "marquee") startErase(e, null);
     return;
   }
+  if (e.button !== 0) return;
 
   // 分隔模式：在点击处切分当前片段。
   if (layout.tool === "split") {
@@ -587,7 +592,7 @@ function onRollPointerDown(e: PointerEvent): void {
   }
 
   // 顶栏的鼠标模式决定左键的默认含义；Shift/Alt 随时可以临时切到框选。
-  const wantsMarquee = e.shiftKey || e.altKey || layout.tool === "select";
+  const wantsMarquee = e.shiftKey || e.altKey || layout.tool === "marquee";
   if (wantsMarquee) {
     capturePointer(e.currentTarget, e.pointerId);
     mode.value = "marquee";
@@ -610,6 +615,8 @@ function onRollPointerDown(e: PointerEvent): void {
 /** 右键空白处：只给「粘贴」（在指针所在的拍位落音符）。 */
 function onRollContextMenu(e: MouseEvent): void {
   e.preventDefault();
+  // 便捷 / 框选模式里右键不是「菜单」：便捷的删除由音符自己处理，框选是拖删除框。
+  if (layout.tool === "quick" || layout.tool === "marquee") return;
   if ((e.target as HTMLElement).closest(".roll-note")) return;
   const c = clip.value;
   if (!c) return;
@@ -633,10 +640,21 @@ function onRollContextMenu(e: MouseEvent): void {
   };
 }
 
-/** 右键音符：复制 / 剪切 / 粘贴 / 删除（点已选中的音符时删除整组）。 */
+/** 右键音符：绘制模式出菜单；便捷模式直接删除；框选模式的删除框已经在 pointerdown 里起手。 */
 function onNoteContextMenu(e: MouseEvent, index: number): void {
   e.preventDefault();
   e.stopPropagation();
+  if (layout.tool === "marquee") return;
+  if (layout.tool === "quick") {
+    const target = clip.value?.notes[index];
+    if (!target) return;
+    const indices =
+      selection.isNoteSelected(index) && selection.noteIndices.length > 1
+        ? [...selection.noteIndices]
+        : [index];
+    void deleteNotes(indices);
+    return;
+  }
   const c = clip.value;
   const note = c?.notes[index];
   if (!c || !note) return;
@@ -1384,7 +1402,9 @@ onUnmounted(() => {
             @pointerenter="onKeyPointerEnter(p)"
           >
             <span v-if="isBlack(p)" class="key-cap" />
-            <span v-else-if="p % 12 === 0" class="key-label">{{ noteName(p) }}</span>
+            <span class="key-label" :class="{ octave: p % 12 === 0, black: isBlack(p) }">
+              {{ noteName(p) }}
+            </span>
           </div>
         </div>
       </div>
@@ -1393,7 +1413,7 @@ onUnmounted(() => {
         <div
           ref="rollEl"
           class="roll"
-          :class="{ 'eraser-mode': layout.tool === 'eraser' }"
+          :class="{ 'quick-mode': layout.tool === 'quick' }"
           :style="{ width: rollWidth, height: rollHeight, ...rollGridStyle }"
           @pointerdown="onRollPointerDown"
           @pointermove="onPointerMove"
@@ -1437,7 +1457,7 @@ onUnmounted(() => {
               selected: selection.isNoteSelected(i),
               dragging: moveDrag?.base.some((b) => b.index === i),
               legato: !!noteOf(i, n).legato,
-              'erase-cursor': layout.tool === 'eraser',
+              'erase-cursor': layout.tool === 'quick',
             }"
             :style="noteStyle(noteOf(i, n))"
             :data-index="i"
@@ -1684,7 +1704,22 @@ onUnmounted(() => {
   position: relative;
   padding-left: 6px;
   font-size: 8.5px;
+  line-height: 1;
+  letter-spacing: -0.02em;
   color: rgb(var(--md-on-surface-muted));
+  pointer-events: none;
+  white-space: nowrap;
+}
+/* 黑键的音名让到深色键帽右侧，压在白键区域上 */
+.key-label.black {
+  margin-left: 38px;
+  padding-left: 0;
+  font-size: 8px;
+}
+/* 每个 C 加粗：八度分界一眼可辨，其余音名保持轻量 */
+.key-label.octave {
+  font-weight: 700;
+  color: rgb(var(--md-on-surface));
 }
 
 /* 卷帘：横向滚动容器，内容原点 = 工程起点 */
@@ -1835,12 +1870,12 @@ onUnmounted(() => {
   background-color: rgb(var(--md-primary) / 0.16);
   pointer-events: none;
 }
-/* 橡皮模式：光标提示「这一下是删除」 */
+/* 便捷模式：光标提示「左键照常画，右键就是删除」 */
 .roll-note.erase-cursor {
   cursor: cell;
 }
-/* 橡皮模式：空白处也能拖出删除框 */
-.roll.eraser-mode {
+/* 便捷模式：空白处右键不出菜单，给一个「可操作」的光标 */
+.roll.quick-mode {
   cursor: cell;
 }
 .marquee.danger {

@@ -591,7 +591,7 @@ function onKey(e: KeyboardEvent): void {
     layout.devDrawer = false;
     return;
   }
-  // 鼠标模式：与工具岛同一顺序 —— 1 = 绘制，2 = 橡皮，3 = 框选，4 = 分隔，5 = 歌词。
+  // 鼠标模式：与工具岛同一顺序 —— 1 = 绘制，2 = 便捷，3 = 框选，4 = 分隔，5 = 歌词。
   if (!mod && e.key === "1") {
     e.preventDefault();
     layout.setTool("draw");
@@ -599,12 +599,12 @@ function onKey(e: KeyboardEvent): void {
   }
   if (!mod && e.key === "2") {
     e.preventDefault();
-    layout.setTool("eraser");
+    layout.setTool("quick");
     return;
   }
   if (!mod && e.key === "3") {
     e.preventDefault();
-    layout.setTool("select");
+    layout.setTool("marquee");
     return;
   }
   if (!mod && e.key === "4") {

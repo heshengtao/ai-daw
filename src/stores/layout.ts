@@ -29,16 +29,16 @@ export type BuiltinPaneId =
 export type PaneId = BuiltinPaneId | (string & {});
 
 /**
- * 鼠标模式（工具栏五选一）：
- * - `draw`：在空白处左键拖动 = 画出片段 / 音符（创建 / 拖动）；
- * - `select`：左键拖动 = 框选；
+ * 鼠标模式（工具栏三选一 + 两个专用工具）：
+ * - `draw`：绘制 —— 左键拖动创建 / 移动 / 改长度；右键出菜单（复制 / 剪切 / 粘贴 / 删除）；
+ * - `quick`：便捷 —— 左键与绘制一致，**右键直接删除**指针下的音符 / 片段，不出菜单；
+ * - `marquee`：框选 —— 左键拖动框选多个；**右键拖动框选后立刻批量删除**；
  * - `split`：左键点击片段 = 在该处切开（razor）；
- * - `lyric`：左键点音符 = 就地填词（编排视图无作用）；
- * - `eraser`：左键点片段 / 音符 = 直接删除（右键仍出菜单）。
+ * - `lyric`：左键点音符 = 就地填词（编排视图无作用）。
  *
  * 共用同一个手势，只能靠模式区分，因此必须由用户显式选择。
  */
-export type Tool = "draw" | "select" | "split" | "lyric" | "eraser";
+export type Tool = "draw" | "quick" | "marquee" | "split" | "lyric";
 
 /**
  * 下窗口的视图标识。
@@ -61,7 +61,7 @@ export type EditLaneView = Exclude<LaneView, "automation">;
 export const EDIT_LANE_VIEWS: EditLaneView[] = ["lane", "score", "keyboard"];
 
 /** 鍏ㄩ儴榧犳爣妯″紡锛堥『搴忓嵆椤舵爮閲岀殑灞曠ず椤哄簭锛夈€?*/
-export const TOOLS: Tool[] = ["draw", "eraser", "select", "split", "lyric"];
+export const TOOLS: Tool[] = ["draw", "quick", "marquee", "split", "lyric"];
 
 /** 鍏ㄩ儴鍙敤闈㈡澘鐨勫厓鏁版嵁锛堜緵"鏂板缓鏍囩"閫夋嫨鍣ㄥ睍绀猴級銆傛枃妗堟槸 i18n key锛屾覆鏌撴椂缈昏瘧銆?*/
 export const PANES: { id: BuiltinPaneId; labelKey: string; hintKey: string }[] = [
@@ -267,7 +267,9 @@ export const useLayoutStore = defineStore("layout", () => {
     saved.activeTab && tabs.value.includes(saved.activeTab) ? saved.activeTab : tabs.value[0],
   );
   // 榛樿銆岀粯鍒躲€嶏細鍒涘缓鏄渶甯哥敤鐨勫姩浣滐紝妗嗛€?/ 鍒囧垎闅忔椂鍙互鍒囷紙椤舵爮鎸夐挳 / 蹇嵎閿?1 / 2 / 3锛夈€?
-  const tool = ref<Tool>(TOOLS.includes(saved.tool as Tool) ? (saved.tool as Tool) : "draw");
+  // 启动后固定回到「绘制」：创建 / 移动是最常用的动作，框选、便捷随时按 1 / 2 / 3 切。
+  // 不恢复上次的模式——上次停在「框选」时，用户一进来点空白处本想画音符，却只拉出一个框。
+  const tool = ref<Tool>("draw");
   // 涓や釜瑙嗗浘鐨勫簳閮ㄧ獥鏍煎叡鐢ㄤ竴浠介珮搴︼細鍒囬〉闈㈡椂绐楁牸锛堜互鍙婂畠涓婃柟鐨勬诞鍔ㄥ伐鍏峰矝锛変笉浼氳烦銆?
   // 鏃х増鏈妸涓や唤楂樺害鍒嗗紑瀛橈紙`laneHeight` / `automationHeight`锛夛紝杩欓噷鍏煎璇讳竴娆℃棫鍊笺€?
   const laneHeight = ref(clampLaneHeight(saved.laneHeight ?? saved.automationHeight ?? 120));

@@ -7,12 +7,11 @@
  */
 import { computed } from "vue";
 import { useRoute } from "vue-router";
-import { LanguageIcon, PaintBrushIcon } from "@heroicons/vue/24/outline";
+import { BoltIcon, LanguageIcon, PaintBrushIcon } from "@heroicons/vue/24/outline";
 import Tooltip from "@/components/common/Tooltip.vue";
 import PanelIcon from "@/components/common/PanelIcon.vue";
 import MarqueeIcon from "@/components/common/icons/MarqueeIcon.vue";
 import SplitIcon from "@/components/common/icons/SplitIcon.vue";
-import EraserIcon from "@/components/common/icons/EraserIcon.vue";
 import { useLayoutStore, type Tool } from "@/stores/layout";
 import { useI18n } from "@/i18n";
 
@@ -54,11 +53,11 @@ function toggleBottomLane(): void {
   else layout.showAutomation = !layout.showAutomation;
 }
 
-/** 五种鼠标模式（顺序即展示顺序与数字快捷键）：绘制 / 橡皮 / 框选 / 分隔 / 歌词。 */
+/** 五种鼠标模式（顺序即展示顺序与数字快捷键）：绘制 / 便捷 / 框选 / 分隔 / 歌词。 */
 const toolOptions: { id: Tool; icon: unknown; labelKey: string }[] = [
   { id: "draw", icon: PaintBrushIcon, labelKey: "topbar.toolDraw" },
-  { id: "eraser", icon: EraserIcon, labelKey: "topbar.toolEraser" },
-  { id: "select", icon: MarqueeIcon, labelKey: "topbar.toolSelect" },
+  { id: "quick", icon: BoltIcon, labelKey: "topbar.toolQuick" },
+  { id: "marquee", icon: MarqueeIcon, labelKey: "topbar.toolSelect" },
   { id: "split", icon: SplitIcon, labelKey: "topbar.toolSplit" },
   { id: "lyric", icon: LanguageIcon, labelKey: "topbar.toolLyric" },
 ];
