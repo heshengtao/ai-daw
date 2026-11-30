@@ -72,7 +72,7 @@ fn module_label(module: &Path) -> String {
         .unwrap_or_else(|| module.display().to_string())
 }
 
-pub use imp::{is_wedged, post_service, run_on};
+pub use imp::{is_wedged, post_service, release_on, run_on};
 
 #[cfg(target_os = "windows")]
 mod imp {
@@ -255,6 +255,34 @@ mod imp {
         }
     }
 
+    /// 把一个值（通常是插件实例的最后一个引用）投递到模块线程上**释放**。
+    ///
+    /// 实例必须在**创建它的线程**上销毁：Kontakt 8 是 Qt 程序，在别的线程析构会先报
+    /// `QObject::~QObject: Timers cannot be stopped from another thread`，然后整个进程
+    /// 0xC0000005 / 0xC0000409。宿主的播放器是在音频线程重建的，旧实例就是在那条线程上
+    /// 被 drop 的——所以这里要把它送回模块线程。
+    ///
+    /// 返回 `false` 表示这条模块线程已经不在了，调用方就地释放（总比泄漏强）。
+    pub fn release_on<T: Send + 'static>(module: &Path, value: T) -> bool {
+        let key = module_key(module);
+        let host = {
+            let Ok(map) = registry().lock() else {
+                return false;
+            };
+            let Some(host) = map.get(&key).map(Arc::clone) else {
+                return false;
+            };
+            host
+        };
+        let queued = host.queue.send(Box::new(move || drop(value)));
+        if queued.is_ok() {
+            host.wake();
+            true
+        } else {
+            false
+        }
+    }
+
     /// 往 `module` 的插件线程排一个「服务窗口」任务，**不等待**。
     ///
     /// 同一时刻最多排一个：插件线程卡住时不会堆积任务，ticker 也不会被拖住。
@@ -310,6 +338,11 @@ mod imp {
 
     pub fn post_service(_module: &Path, task: impl FnOnce() + Send + 'static) {
         let _ = crate::dispatch::on_main_thread(task);
+    }
+
+    /// 非 Windows：插件都住在主线程上，直接投递到主线程释放即可。
+    pub fn release_on<T: Send + 'static>(_module: &Path, value: T) -> bool {
+        crate::dispatch::on_main_thread(move || drop(value)).is_ok()
     }
 
     pub fn is_wedged(_module: &Path) -> bool {

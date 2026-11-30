@@ -124,15 +124,15 @@ fn exec(
         // 不会再重置乐器的配置。抢救后要重新取一份工程快照（状态已写进去）。
         capture_plugin_states(state);
         project = state.engine.lock().unwrap().project().clone();
-    }
-    state.audio.sync_events(&project, &events);
-    // 结构性变更会重建播放器，但插件实例会被**搬到新播放器复用**，所以只有「乐器真的被换掉
-    // / 轨道被删」的那些窗口才失效、才需要关——其余照旧开着。
-    if structural {
+        // **先收界面，再重建**。重建会把「乐器被换掉 / 轨道被删」的实例销毁，而那些实例的
+        // 原生界面还挂在它们身上：顺序反过来就是「先销毁实例、后关界面」，插件在关界面的
+        // 回调里踩到已经释放的内存。Kontakt 8 这种自带内存池的插件会直接 `__fastfail`
+        // （0xC0000409 / STATUS_STACK_BUFFER_OVERRUN），表现就是「切走再切回来闪退」。
         if let Some(app) = app {
             close_stale_plugin_windows(app, state);
         }
     }
+    state.audio.sync_events(&project, &events);
     (project, events)
 }
 

@@ -104,7 +104,7 @@ impl EditorHandle {
                         return Err(HostError::NoEditor);
                     }
                 }
-                let mut window = vst3_host::PluginWindow::new(handle.clone());
+                let mut window = vst3_host::PluginWindow::new(handle.shared());
                 window
                     .open()
                     .map_err(|e| HostError::Editor(e.to_string()))?;

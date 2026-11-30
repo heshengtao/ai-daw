@@ -25,7 +25,55 @@ const MAX_PENDING_NOTE_IDS: usize = 128;
 ///
 /// 原生编辑器必须附着在正在发声的那个实例上，所以这里用 `Arc<Mutex<..>>` 把所有权拆开：
 /// 音频线程按块加锁处理，界面线程按需加锁开窗/查询。
-pub type Vst3EditorHandle = Arc<Mutex<vst3_host::Plugin>>;
+///
+/// 外层这层壳不是为了包装，而是为了 **`Drop`**：最后一个引用被释放时，实例要回到
+/// **创建它的那条插件线程**上销毁。Kontakt 8（Qt）在别的线程析构会 `QObject::~QObject:
+/// Timers cannot be stopped from another thread` 然后整个进程崩掉——而宿主的播放器是在
+/// 音频线程重建、顺手把旧实例 drop 在那里的。见 [`crate::plugin_thread::release_on`]。
+#[derive(Clone)]
+pub struct Vst3EditorHandle {
+    inner: Arc<Mutex<vst3_host::Plugin>>,
+    /// 创建这个实例的模块（据此把销毁派发回那条线程）；拿不到就是 `None`（就地释放）。
+    module: Option<std::path::PathBuf>,
+}
+
+impl std::ops::Deref for Vst3EditorHandle {
+    type Target = Arc<Mutex<vst3_host::Plugin>>;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl Vst3EditorHandle {
+    /// 接管一个刚加载好的实例。
+    pub fn new(plugin: vst3_host::Plugin) -> Self {
+        let module = Some(plugin.info().path.clone());
+        Self {
+            inner: Arc::new(Mutex::new(plugin)),
+            module,
+        }
+    }
+
+    /// 裸共享指针：`vst3_host::PluginWindow` 只认这个类型。
+    pub fn shared(&self) -> Arc<Mutex<vst3_host::Plugin>> {
+        Arc::clone(&self.inner)
+    }
+}
+
+impl Drop for Vst3EditorHandle {
+    fn drop(&mut self) {
+        // 还有别人拿着：由最后一个负责派发，这里什么也不做。
+        if Arc::strong_count(&self.inner) != 1 {
+            return;
+        }
+        if let Some(module) = &self.module {
+            // 投递成功时，最后一个引用会在这条模块线程上被 drop；失败就落回这里释放。
+            if crate::plugin_thread::release_on(module, Arc::clone(&self.inner)) {
+                return;
+            }
+        }
+    }
+}
 
 struct ParamMeta {
     rack_id: u32,
@@ -123,7 +171,7 @@ impl Vst3HostedPlugin {
         let loaded_block = plugin.block_size();
 
         Vst3HostedPlugin {
-            inner: Arc::new(Mutex::new(plugin)),
+            inner: Vst3EditorHandle::new(plugin),
             id,
             name: info.name,
             kind,
@@ -143,7 +191,7 @@ impl Vst3HostedPlugin {
 
     /// 给界面用的编辑器句柄（与音频线程共享同一实例）。
     pub fn editor_handle(&self) -> Vst3EditorHandle {
-        Arc::clone(&self.inner)
+        self.inner.clone()
     }
 
     /// 是否自带原生编辑器。
