@@ -292,22 +292,28 @@ static WINDOWS: &[RuntimeAsset] = &[
         required: &["onnxruntime.dll"],
         bundled: true,
         parts: &[RuntimePart {
-            archive: "onnxruntime-win-x64-1.30.0.zip",
-            bytes: 82_645_522,
-            pick_bytes: Some(5_936_510),
+            archive: "microsoft.ml.onnxruntime.1.30.0.nupkg",
+            bytes: 157_230_753,
+            pick_bytes: Some(16_484_464),
             disk_bytes: 16_484_464,
-            sha256: None,
-            sources: &[RuntimeSource {
-                region: "intl",
-                url: "https://github.com/microsoft/onnxruntime/releases/download/v1.30.0/onnxruntime-win-x64-1.30.0.zip",
-            }],
+            sha256: Some("30df119bd9164eaa187666d93147448fdd4a9a1a3caf83f1505daf7af2d1c5d2"),
+            sources: &[
+                RuntimeSource {
+                    region: "intl",
+                    url: "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.30.0/microsoft.ml.onnxruntime.1.30.0.nupkg",
+                },
+                RuntimeSource {
+                    region: "cn",
+                    url: "https://mirrors.huaweicloud.com/artifactory/api/nuget/v3/nuget-remote/microsoft.ml.onnxruntime/1.30.0/microsoft.ml.onnxruntime.1.30.0.nupkg",
+                },
+            ],
             files: &[
                 RuntimeFile {
-                    inner: "onnxruntime-win-x64-1.30.0/lib/onnxruntime.dll",
+                    inner: "runtimes/win-x64/native/onnxruntime.dll",
                     dest: "onnxruntime.dll",
                 },
                 RuntimeFile {
-                    inner: "onnxruntime-win-x64-1.30.0/lib/onnxruntime_providers_shared.dll",
+                    inner: "runtimes/win-x64/native/onnxruntime_providers_shared.dll",
                     dest: "onnxruntime_providers_shared.dll",
                 },
             ],
@@ -795,17 +801,23 @@ static LINUX: &[RuntimeAsset] = &[
         required: &["libonnxruntime.so.1.30.0"],
         bundled: true,
         parts: &[RuntimePart {
-            archive: "onnxruntime-linux-x64-1.30.0.tgz",
-            bytes: 11_306_877,
+            archive: "microsoft.ml.onnxruntime.1.30.0.nupkg",
+            bytes: 157_230_753,
             pick_bytes: None,
-            disk_bytes: 11_306_877,
-            sha256: None,
-            sources: &[RuntimeSource {
-                region: "intl",
-                url: "https://github.com/microsoft/onnxruntime/releases/download/v1.30.0/onnxruntime-linux-x64-1.30.0.tgz",
-            }],
+            disk_bytes: 28_985_152,
+            sha256: Some("30df119bd9164eaa187666d93147448fdd4a9a1a3caf83f1505daf7af2d1c5d2"),
+            sources: &[
+                RuntimeSource {
+                    region: "intl",
+                    url: "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.30.0/microsoft.ml.onnxruntime.1.30.0.nupkg",
+                },
+                RuntimeSource {
+                    region: "cn",
+                    url: "https://mirrors.huaweicloud.com/artifactory/api/nuget/v3/nuget-remote/microsoft.ml.onnxruntime/1.30.0/microsoft.ml.onnxruntime.1.30.0.nupkg",
+                },
+            ],
             files: &[RuntimeFile {
-                inner: "onnxruntime-linux-x64-1.30.0/lib/libonnxruntime.so.1.30.0",
+                inner: "runtimes/linux-x64/native/libonnxruntime.so",
                 dest: "libonnxruntime.so.1.30.0",
             }],
         }],

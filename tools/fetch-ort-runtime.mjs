@@ -15,7 +15,8 @@
  * 用法：`npm run fetch:ort`（已有文件就跳过，`--force` 重下）。
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, rmSync, copyFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, rmSync, copyFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -25,7 +26,8 @@ const FORCE = process.argv.includes("--force");
 
 const ORT = "1.30.0";
 const NUGET = "https://api.nuget.org/v3-flatcontainer";
-const GH = `https://github.com/microsoft/onnxruntime/releases/download/v${ORT}`;
+const NUGET_CN = "https://mirrors.huaweicloud.com/artifactory/api/nuget/v3/nuget-remote";
+const ORT_NUPKG_SHA256 = "30df119bd9164eaa187666d93147448fdd4a9a1a3caf83f1505daf7af2d1c5d2";
 
 /** 当前平台要准备什么：目标文件名 → 来源。 */
 function plan() {
@@ -50,13 +52,15 @@ function plan() {
   // macOS：ONNX Runtime 是**静态链接**进 app 的（那里没有 CUDA，不需要运行期换 dylib），
   // 所以没有随包文件要准备。
   if (process.platform === "linux" && process.arch === "x64") {
+    const path = `microsoft.ml.onnxruntime/${ORT}/microsoft.ml.onnxruntime.${ORT}.nupkg`;
     return {
       files: ["libonnxruntime.so"],
       steps: [
         {
-          url: `${GH}/onnxruntime-linux-x64-${ORT}.tgz`,
-          kind: "tgz",
-          pick: { [`onnxruntime-linux-x64-${ORT}/lib/libonnxruntime.so.${ORT}`]: "libonnxruntime.so" },
+          urls: [`${NUGET}/${path}`, `${NUGET_CN}/${path}`],
+          sha256: ORT_NUPKG_SHA256,
+          kind: "zip",
+          pick: { "runtimes/linux-x64/native/libonnxruntime.so": "libonnxruntime.so" },
         },
       ],
     };
@@ -64,26 +68,47 @@ function plan() {
   return null;
 }
 
-async function download(url, dest) {
-  const res = await fetch(url, { redirect: "follow" });
-  if (!res.ok) throw new Error(`下载失败 ${res.status}：${url}`);
-  const buf = Buffer.from(await res.arrayBuffer());
-  const { writeFileSync } = await import("node:fs");
-  writeFileSync(dest, buf);
-  return buf.length;
+async function download(urls, dest, expectedSha256) {
+  let lastErr;
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, { redirect: "follow" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (expectedSha256) {
+        const actual = createHash("sha256").update(buf).digest("hex");
+        if (actual !== expectedSha256) {
+          throw new Error(`SHA-256 校验失败（期望 ${expectedSha256}，实际 ${actual}）`);
+        }
+      }
+      writeFileSync(dest, buf);
+      return buf.length;
+    } catch (error) {
+      lastErr = new Error(`下载失败（${url}）：${error.message}`);
+    }
+  }
+  throw lastErr;
 }
 
-function extract(archive, kind, into) {
+function psQuote(value) {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+function extract(archive, kind, into, entries = []) {
   mkdirSync(into, { recursive: true });
   if (kind === "zip") {
     if (process.platform === "win32") {
       execFileSync(
         "powershell",
-        ["-NoProfile", "-Command", `Expand-Archive -Force -LiteralPath '${archive}' -DestinationPath '${into}'`],
+        [
+          "-NoProfile",
+          "-Command",
+          `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory(${psQuote(archive)}, ${psQuote(into)})`,
+        ],
         { stdio: "inherit" },
       );
     } else {
-      execFileSync("unzip", ["-o", "-q", archive, "-d", into], { stdio: "inherit" });
+      execFileSync("unzip", ["-o", "-q", archive, ...entries, "-d", into], { stdio: "inherit" });
     }
   } else {
     execFileSync("tar", ["-xzf", archive, "-C", into], { stdio: "inherit" });
@@ -129,13 +154,14 @@ async function main() {
   mkdirSync(work, { recursive: true });
   try {
     for (const [index, step] of p.steps.entries()) {
-      // 临时名必须带正确扩展名（PowerShell 的 Expand-Archive 只认 .zip）。
+      // 临时名带正确扩展名（方便排查归档类型）。
       const name = `step-${index}.${step.kind === "zip" ? "zip" : "tgz"}`;
       const archive = join(work, name);
-      const bytes = await download(step.url, archive);
+      const urls = step.urls ?? [step.url];
+      const bytes = await download(urls, archive, step.sha256);
       console.log(`[ort] 下载 ${name}（${(bytes / 1048576).toFixed(1)} MB）`);
       const unpacked = join(work, `${name}.dir`);
-      extract(archive, step.kind, unpacked);
+      extract(archive, step.kind, unpacked, Object.keys(step.pick));
       for (const [inner, target] of Object.entries(step.pick)) {
         const found = find(unpacked, inner);
         if (!found) throw new Error(`归档里没有 ${inner}`);

@@ -18,7 +18,8 @@
 # 随包的 ONNX Runtime 版本：与 `crates/local-ai/src/backend/runtime.rs` 的
 # `ORT_VERSION` / `libonnxruntime.so.1.30.0` 必须一致（`installed()` 逐文件判定）。
 ARG ORT_VERSION=1.30.0
-# 目标架构：Docker 自动注入。arm64 必须取 `onnxruntime-linux-aarch64-*`，
+ARG ORT_NUPKG_SHA256=30df119bd9164eaa187666d93147448fdd4a9a1a3caf83f1505daf7af2d1c5d2
+# 目标架构：Docker 自动注入。NuGet 包内路径为 `linux-x64` / `linux-arm64`，
 # 否则镜像里装的是 x86_64 的 .so，`ort` 加载时会直接失败（`ldd` 报 not a dynamic executable）。
 ARG TARGETARCH
 
@@ -38,14 +39,17 @@ RUN pnpm build
 FROM rust:1-bookworm AS builder
 # 全局 ARG 只在 FROM 里可见；RUN 里要用必须在本阶段重新声明。
 ARG ORT_VERSION
+ARG ORT_NUPKG_SHA256
 ARG TARGETARCH
 
-# pkg-config（找 libssl / alsa）、openssl 头、alsa 头；curl 用来取随包的 ONNX Runtime。
+# pkg-config（找 libssl / alsa）、openssl 头、alsa 头；curl / unzip 用来取随包的 ONNX Runtime。
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
         libssl-dev \
         libasound2-dev \
+        libxcb1-dev \
         curl \
+        unzip \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
@@ -55,6 +59,7 @@ WORKDIR /src
 # 必须在编译时就位；其余（node_modules / target / docs）由 `.dockerignore` 挡掉。
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY vendor ./vendor
 COPY skills ./skills
 COPY src/data ./src/data
 COPY src-tauri/resources ./src-tauri/resources
@@ -68,9 +73,9 @@ RUN cargo build --release -p ai-daw-daemon --no-default-features --bin aidawd \
              /src/target/release/vst3-host-probe \
              /src/target/release/clap-scan-probe
 
-# 随包的 ONNX Runtime 基线。桌面用 `npm run fetch:ort`，镜像用同一条官方发布包、
+# 随包的 ONNX Runtime 基线。桌面用 `npm run fetch:ort`，镜像用同一份官方 NuGet 发布包、
 # 同一个版本、同一个文件名（`installed()` 按名字判定）。
-# 架构必须跟目标一致：官方包名里 amd64 → `x64`、arm64 → `aarch64`。
+# 架构必须跟目标一致：NuGet 包内路径为 `linux-x64` / `linux-arm64`。
 #
 # `TARGETARCH` **不能当唯一来源**：它是 BuildKit 的自动参数，而本机只能用经典构建器
 # （BuildKit 拉 `auth.docker.io` 会超时）。经典构建器不会设置它 → 静默回落到 x64，
@@ -78,14 +83,18 @@ RUN cargo build --release -p ai-daw-daemon --no-default-features --bin aidawd \
 # 这里以构建阶段的真实架构为准，再用 ELF 头自检（62 = x86_64，183 = aarch64）。
 RUN set -eux; \
     case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
-        arm64|aarch64) ORT_ARCH=aarch64; WANT_EM=183 ;; \
-        *)             ORT_ARCH=x64;     WANT_EM=62  ;; \
+        arm64|aarch64) ORT_ARCH=arm64; WANT_EM=183 ;; \
+        *)             ORT_ARCH=x64;   WANT_EM=62  ;; \
     esac; \
     curl -fsSL --retry 3 \
-        "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-${ORT_ARCH}-${ORT_VERSION}.tgz" \
-      | tar xz -C /opt; \
-    mv "/opt/onnxruntime-linux-${ORT_ARCH}-${ORT_VERSION}" /opt/ort-bundle; \
-    test -f "/opt/ort-bundle/lib/libonnxruntime.so.${ORT_VERSION}"; \
+        "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VERSION}/microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg" \
+        -o /tmp/ort.nupkg; \
+    echo "${ORT_NUPKG_SHA256}  /tmp/ort.nupkg" | sha256sum -c -; \
+    mkdir -p /opt/ort-bundle/lib; \
+    unzip -p /tmp/ort.nupkg "runtimes/linux-${ORT_ARCH}/native/libonnxruntime.so" \
+        > "/opt/ort-bundle/lib/libonnxruntime.so.${ORT_VERSION}"; \
+    rm -f /tmp/ort.nupkg; \
+    test -s "/opt/ort-bundle/lib/libonnxruntime.so.${ORT_VERSION}"; \
     GOT_EM=$(od -An -tu2 -j18 -N2 "/opt/ort-bundle/lib/libonnxruntime.so.${ORT_VERSION}" | tr -d ' \n'); \
     echo "ORT arch check: e_machine=$GOT_EM (want $WANT_EM, TARGETARCH=${TARGETARCH:-unset})"; \
     [ "$GOT_EM" = "$WANT_EM" ] || { echo "ONNX Runtime 架构不匹配：下载到 e_machine=$GOT_EM，期望 $WANT_EM"; exit 1; }
