@@ -9,7 +9,7 @@ members = ["crates/child-guard", "crates/ipc", "crates/plugin-api", "crates/synt
 vst3-host = { path = "vendor/vst3-host" }
 
 [workspace.package]
-version = "1.9.0"
+version = "1.9.1"
 edition = "2021"
 license = "Apache-2.0"
 

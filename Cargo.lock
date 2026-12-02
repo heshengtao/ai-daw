@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "ai-daw-analysis"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "ebur128",
  "rustfft",
@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "ai-daw-asset"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "ai-daw-engine",
  "hound",
@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "ai-daw-child-guard"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "ai-daw-daemon"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "ai-daw-analysis",
  "ai-daw-asset",
@@ -93,14 +93,14 @@ dependencies = [
 
 [[package]]
 name = "ai-daw-effects"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "ai-daw-plugin-api",
 ]
 
 [[package]]
 name = "ai-daw-engine"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "ai-daw-analysis",
  "ai-daw-effects",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "ai-daw-extensions"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "ai-daw-host-vst3"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "ai-daw-plugin-api",
  "block2",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "ai-daw-instruments"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "ai-daw-plugin-api",
  "rustysynth-ext",
@@ -171,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "ai-daw-ipc"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "ai-daw-plugin-api",
  "serde",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "ai-daw-local-ai"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "beat-this",
  "half",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "ai-daw-mastering"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "ai-daw-analysis",
  "serde",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "ai-daw-plugin-api"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -207,14 +207,14 @@ dependencies = [
 
 [[package]]
 name = "ai-daw-synth"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "ai-daw-plugin-api",
 ]
 
 [[package]]
 name = "ai-daw-vst3-helper"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "objc2",
  "objc2-app-kit",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "aidaw"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "clap",
  "serde_json",
