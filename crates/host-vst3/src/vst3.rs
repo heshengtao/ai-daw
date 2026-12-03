@@ -55,13 +55,27 @@ impl std::ops::Deref for Vst3EditorHandle {
 }
 
 impl Vst3EditorHandle {
-    /// 接管一个刚加载好的实例。
+    /// 接管一个刚加载好的实例（按插件路径作为模块线程键）。
+    pub fn new(plugin: vst3_host::Plugin) -> Self {
+        let module = Some(plugin.info().path.clone());
+        Self::new_with_module(plugin, module)
+    }
+
+    /// 接管一个刚加载好的实例，并显式指定它所属的模块线程（隔离模式传 `None`）。
+    pub fn new_with_module(
+        plugin: vst3_host::Plugin,
+        module: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self::with_meta(plugin, Arc::new(Vec::new()), Arc::new(Vec::new()), module)
+    }
+
+    /// 接管一个刚加载好的实例，连同宿主侧缓存的参数表 / 出厂预设表。
     fn with_meta(
         plugin: vst3_host::Plugin,
         params: Arc<Vec<ParamMeta>>,
         presets: Arc<Vec<(FactoryPreset, Vst3PresetTarget)>>,
+        module: Option<std::path::PathBuf>,
     ) -> Self {
-        let module = Some(plugin.info().path.clone());
         Self {
             inner: Arc::new(Mutex::new(plugin)),
             module,
@@ -73,6 +87,11 @@ impl Vst3EditorHandle {
     /// 裸共享指针：`vst3_host::PluginWindow` 只认这个类型。
     pub fn shared(&self) -> Arc<Mutex<vst3_host::Plugin>> {
         Arc::clone(&self.inner)
+    }
+
+    /// 创建这个实例的模块路径（隔离模式为 `None`）。
+    pub fn module(&self) -> Option<&std::path::Path> {
+        self.module.as_deref()
     }
 
     /// 格式化参数显示值（委托插件控制器）。
@@ -184,6 +203,16 @@ pub struct Vst3HostedPlugin {
 impl Vst3HostedPlugin {
     /// 从已加载的 `vst3-host` 插件构造适配器。
     pub fn from_loaded(id: String, plugin: vst3_host::Plugin) -> Self {
+        let module = Some(plugin.info().path.clone());
+        Self::from_loaded_with_module(id, plugin, module)
+    }
+
+    /// 从已加载的 `vst3-host` 插件构造适配器，并指定所属模块线程（隔离模式传 `None`）。
+    pub fn from_loaded_with_module(
+        id: String,
+        plugin: vst3_host::Plugin,
+        module: Option<std::path::PathBuf>,
+    ) -> Self {
         let info = plugin.info().clone();
         // VST3 的类别字符串形如 `"Instrument|Synth"` / `"Fx"`。
         let kind = if info.category.contains("Instrument") {
@@ -279,6 +308,7 @@ impl Vst3HostedPlugin {
                 plugin,
                 Arc::clone(&params),
                 Arc::clone(&presets),
+                module,
             ),
             id,
             name: info.name,
@@ -395,50 +425,81 @@ impl Plugin for Vst3HostedPlugin {
     }
 
     fn prepare(&mut self, sample_rate: f64, block_size: usize) {
-        // 实例可能是**复用**来的（重建 Player 时从旧播放器搬过来）：它可能已在处理。
-        // 配置没变时 `start_processing` 是幂等的，不必重来；变了才先停、重配、再起。
+        // 实例可能是**复用**来的（重建 Player 时从旧播放器搬过来）：配置没变且已在处理时
+        // 直接返回，避免在重建播放器时对每个活实例锁互斥锁或跨线程派发。
         let block_size = block_size.max(1);
         let reconfigure = self.sample_rate != sample_rate || self.block_size != block_size;
+        if !reconfigure && self.started {
+            return;
+        }
         let was_started = self.started;
         self.sample_rate = sample_rate;
         self.block_size = block_size;
         let inputs = self.io.inputs as usize;
         self.buffers = AudioBuffers::new(inputs, ENGINE_CHANNELS, block_size, sample_rate);
-        self.started = match self.inner.lock() {
-            Ok(mut plugin) => {
-                if reconfigure {
-                    if was_started {
-                        let _ = plugin.stop_processing();
-                    }
-                    // 重配会让插件丢弃声部，旧的 NoteId 不再有效。
-                    self.note_ids.clear();
-                    // **必须**把真实采样率交给插件。实例是加载时按 `vst3-host` 的默认 44100
-                    // 配置的，不 `reconfigure` 就等于告诉插件「你在 44100 上跑」：它内部所有
-                    // 采样率相关的计算（振荡器相位、包络/LFO 时间、延迟线）都按 44100 走，
-                    // 而宿主按设备采样率消费它的样本——音高与速度整体被拉伸
-                    // 设备采样率/44100 倍。48000 的设备上正好 **+146.6 音分（≈一个半音，
-                    // 听上去像「高了一个大二度」）且快 8.8%**，且只影响 VST3：
-                    // CLAP 与 AU 后端都在激活时把采样率告诉了插件。
-                    if let Err(err) = plugin.reconfigure(sample_rate, block_size) {
-                        eprintln!("VST3 重配采样率失败（{}）：{err}", self.id);
-                    }
+        if reconfigure {
+            // 重配会让插件丢弃声部，旧的 NoteId 不再有效。
+            self.note_ids.clear();
+        }
+        let id = self.id.clone();
+        let sidechain_ch = self.sidechain_ch;
+        let shared = self.inner.shared();
+        // 先在主线程上把模块路径拿下来：`run_on` 要它，而闭包不能捕获 `self`。
+        let module = self.inner.module().map(|p| p.to_path_buf());
+        if reconfigure {
+            // 重配会让插件丢弃声部，旧的 NoteId 不再有效。
+            self.note_ids.clear();
+        }
+        let work = move || -> (bool, usize, Option<BusAudioBuffers>) {
+            let Ok(mut plugin) = shared.lock() else {
+                return (false, 0, None);
+            };
+            if reconfigure {
+                if was_started {
+                    let _ = plugin.stop_processing();
                 }
-                if self.sidechain_ch > 0 {
-                    if was_started && !reconfigure {
-                        let _ = plugin.stop_processing();
-                    }
-                    if plugin
-                        .set_bus_active(MediaType::Audio, BusDirection::Input, 1, true)
-                        .is_ok()
-                    {
-                        self.bus_buffers = plugin.create_bus_audio_buffers(block_size).ok();
-                    }
+                // **必须**把真实采样率交给插件。实例是加载时按 `vst3-host` 的默认 44100
+                // 配置的，不 `reconfigure` 就等于告诉插件「你在 44100 上跑」：它内部所有
+                // 采样率相关的计算（振荡器相位、包络/LFO 时间、延迟线）都按 44100 走，
+                // 而宿主按设备采样率消费它的样本——音高与速度整体被拉伸
+                // 设备采样率/44100 倍。48000 的设备上正好 **+146.6 音分（≈一个半音，
+                // 听上去像「高了一个大二度」）且快 8.8%**，且只影响 VST3：
+                // CLAP 与 AU 后端都在激活时把采样率告诉了插件。
+                if let Err(err) = plugin.reconfigure(sample_rate, block_size) {
+                    eprintln!("VST3 重配采样率失败（{id}）：{err}");
                 }
-                self.latency = plugin.latency_samples() as usize;
-                plugin.start_processing().is_ok()
             }
-            Err(_) => false,
+            let mut bus_buffers: Option<BusAudioBuffers> = None;
+            if sidechain_ch > 0 {
+                if was_started && !reconfigure {
+                    let _ = plugin.stop_processing();
+                }
+                if plugin
+                    .set_bus_active(MediaType::Audio, BusDirection::Input, 1, true)
+                    .is_ok()
+                {
+                    bus_buffers = plugin.create_bus_audio_buffers(block_size).ok();
+                }
+            }
+            let latency = plugin.latency_samples() as usize;
+            (plugin.start_processing().is_ok(), latency, bus_buffers)
         };
+        let (started, latency, bus_buffers) = match module {
+            Some(module) => {
+                crate::plugin_thread::run_on(
+                    module.as_path(),
+                    crate::plugin_thread::LOAD_TIMEOUT,
+                    work,
+                )
+                .unwrap_or((false, 0, None))
+            }
+            None => work(),
+        };
+        self.started = started;
+        self.latency = latency;
+        if bus_buffers.is_some() {
+            self.bus_buffers = bus_buffers;
+        }
     }
 
     fn set_pitch_bend_range(&mut self, semitones: f32) {
@@ -490,20 +551,38 @@ impl Plugin for Vst3HostedPlugin {
     }
 
     fn save_state(&self) -> Vec<u8> {
-        match self.inner.lock() {
+        let shared = self.inner.shared();
+        let work = move || match shared.lock() {
             Ok(plugin) => plugin.save_state().unwrap_or_default(),
             Err(_) => Vec::new(),
+        };
+        match self.inner.module() {
+            Some(module) => {
+                crate::plugin_thread::run_on(module, crate::plugin_thread::STATE_TIMEOUT, work)
+                    .unwrap_or_default()
+            }
+            None => work(),
         }
     }
 
     fn load_state(&mut self, state: &[u8]) -> Result<(), PluginError> {
-        let mut plugin = self
-            .inner
-            .lock()
-            .map_err(|_| PluginError::InvalidState("插件实例锁中毒".into()))?;
-        plugin
-            .load_state(state)
-            .map_err(|e| PluginError::InvalidState(e.to_string()))
+        let shared = self.inner.shared();
+        let bytes = state.to_vec();
+        let work = move || {
+            let mut plugin = shared
+                .lock()
+                .map_err(|_| PluginError::InvalidState("插件实例锁中毒".into()))?;
+            plugin
+                .load_state(&bytes)
+                .map_err(|e| PluginError::InvalidState(e.to_string()))
+        };
+        match self.inner.module() {
+            Some(module) => {
+                crate::plugin_thread::run_on(module, crate::plugin_thread::LOAD_TIMEOUT, work)
+                    .map_err(|e| PluginError::InvalidState(e.to_string()))?
+            }
+            None => work(),
+        }
     }
 
     fn take_param_changes(&mut self) -> Vec<(ParamId, f32)> {

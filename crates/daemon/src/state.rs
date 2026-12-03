@@ -73,6 +73,12 @@ pub struct AppState {
     /// 窗口对象本身是 thread-local（只能在开它的线程上碰），句柄可以跨线程用——
     /// `SetForegroundWindow` 本来就允许别的线程调用。
     pub editor_windows: Arc<Mutex<HashMap<(u64, PluginSlot), ai_daw_host_vst3::NativeWindow>>>,
+    /// 已开窗口**真正归属哪条线程**（VST3 为模块路径，CLAP / AU 为 `None`）。
+    ///
+    /// 必须独立于 `editor_handles` 维护：切换乐器后新实例会覆写 `editor_handles`，
+    /// 若从 `editor_handles` 反查模块就会跑去新插件的线程关窗（找不到旧窗，旧窗从此
+    /// 关不掉，ticker 也不再泵旧线程）。
+    pub editor_modules: Arc<Mutex<HashMap<(u64, PluginSlot), Option<PathBuf>>>>,
     /// 用户预设（跨工程；文件位置由 `init_presets` 装上）。
     pub presets: Mutex<PresetStore>,
     /// 音色记忆库（跨工程；文件位置由 `init_sound_memories` 装上）。
@@ -220,6 +226,7 @@ impl AppState {
             editor_plugins: Arc::new(Mutex::new(HashMap::new())),
             host_windows: Arc::new(Mutex::new(HashSet::new())),
             editor_windows: Arc::new(Mutex::new(HashMap::new())),
+            editor_modules: Arc::new(Mutex::new(HashMap::new())),
             presets: Mutex::new(PresetStore::load(None)),
             sound_memories: Mutex::new(SoundMemoryStore::load(None)),
             extensions: crate::extensions::open_manager(&host),

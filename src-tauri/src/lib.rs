@@ -109,14 +109,17 @@ fn on_host_window_closing(window: &tauri::Window, event: &tauri::WindowEvent) {
         plugin_window.close();
     }
     state.open_editors.lock().unwrap().remove(&key);
+    state.editor_plugins.lock().unwrap().remove(&key);
+    state.editor_windows.lock().unwrap().remove(&key);
+    state.editor_modules.lock().unwrap().remove(&key);
     state.host_windows.lock().unwrap().remove(&key);
 }
 
 /// 启动插件窗口轮询线程：窗口级的事件（缩放、DPI）必须在**开窗口的那条线程**上泵进插件。
 ///
 /// VST3 的窗口按**模块**分线程（见 `host_vst3::plugin_thread`），CLAP / AU 的窗口住在主线程。
-/// 每拍给「有实例的模块」各排一次服务任务——**不等待**：某个模块的插件卡住时，它那条线程上的
-/// 任务会排队/跳过，别的模块与主线程照常跑。
+/// 每拍给「有实例或有已开窗口的模块」各排一次服务任务——**不等待**：某个模块的插件卡住时，
+/// 它那条线程上的任务会排队/跳过，别的模块与主线程照常跑。
 fn spawn_editor_ticker(app: tauri::AppHandle) {
     thread::Builder::new()
         .name("ai-daw-editors".into())
@@ -125,11 +128,21 @@ fn spawn_editor_ticker(app: tauri::AppHandle) {
 
             let modules: Vec<std::path::PathBuf> = {
                 let state = app.state::<Arc<AppState>>();
-                let handles = state.editor_handles.lock().unwrap();
-                let mut modules: Vec<std::path::PathBuf> = handles
+                let mut modules: Vec<std::path::PathBuf> = state
+                    .editor_handles
+                    .lock()
+                    .unwrap()
                     .values()
                     .filter_map(|slot| slot.module.clone())
                     .collect();
+                modules.extend(
+                    state
+                        .editor_modules
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .filter_map(|module| module.clone()),
+                );
                 modules.sort();
                 modules.dedup();
                 modules
@@ -212,10 +225,12 @@ fn service_editor_windows(app: &tauri::AppHandle, plugin_thread: bool) {
         let mut open = state.open_editors.lock().unwrap();
         let mut meta = state.editor_plugins.lock().unwrap();
         let mut native = state.editor_windows.lock().unwrap();
+        let mut modules = state.editor_modules.lock().unwrap();
         for key in &doomed {
             open.remove(key);
             meta.remove(key);
             native.remove(key);
+            modules.remove(key);
         }
     }
 
@@ -836,6 +851,14 @@ pub fn run() {
             }
             // 会话缓存之外再留一份历史：下次打开即使点了「新建工程」，也能从历史回去。
             ai_daw_daemon::commands::remember_before_exit(app_handle);
+            // 有序收尾：停音频、按各自的线程关插件界面、把插件实例交回模块线程销毁。
+            // 不做这一步的话，进程退出时 Qt 会在错误的线程上析构插件对象
+            // （`QObject::~QObject: Timers cannot be stopped from another thread`），
+            // 紧接着 0xC0000005——「正常关窗却崩了」就是这个。见 `daemon::shutdown`。
+            {
+                let state = app_handle.state::<Arc<AppState>>();
+                ai_daw_daemon::shutdown::shutdown_plugins(&state);
+            }
             // 别把 yue-server 留在后台占着几个 GB 显存。
             ai_daw_daemon::yue_engine::shutdown_on_exit();
         }

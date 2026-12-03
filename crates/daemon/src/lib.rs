@@ -44,6 +44,7 @@ pub mod quarantine;
 pub mod runtimes;
 pub mod server;
 pub mod session;
+pub mod shutdown;
 pub mod singing;
 pub mod sound_memories;
 pub mod soundfont_store;

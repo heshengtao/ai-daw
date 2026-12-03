@@ -584,6 +584,14 @@ struct RenderCore {
 
 impl RenderCore {
     /// 渲染一块交错音频到 `data`（长度必须是 `channels` 的整数倍）。
+    ///
+    /// **循环回卷在块内完成**：把这一块按「到达边界前还剩几帧」切成若干段，走到边界就
+    /// 回卷（`Seek`）并把剩下的帧接着渲染到同一块里。这样：
+    ///
+    /// - 接缝**采样级精确**——不会像以前那样先渲完整块、把边界之后的内容也放出来再硬切，
+    ///   于是既没有多出来的尾巴（漏音），也没有块长的空档（停顿）；
+    /// - 回卷那一帧的 `NoteOn` 由 [`Player::seek`] 的补发机制重新起音，循环后第一个音不会消失；
+    /// - 不循环时走到边界当场暂停（位置精确停在边界上），余下的帧静音。
     fn render(&mut self, data: &mut [f32]) {
         self.status.beat();
         self.player.drain_commands(&mut self.rx);
@@ -595,7 +603,26 @@ impl RenderCore {
         }
         let mut offset = 0usize;
         while offset < frames {
-            let n = (frames - offset).min(self.max_block);
+            // 块长：设备给的一块、剩下的帧、以及「到边界还有多远」三者取最小。
+            let mut n = (frames - offset).min(self.max_block.max(1));
+            if self.player.is_playing() {
+                let boundary = self.player.playback_end_frame();
+                if boundary > 0 {
+                    let position = self.player.position_frames();
+                    if position >= boundary {
+                        // 到达边界：循环 → 采样级无缝回到范围起点（还在播，继续填这一块）；
+                        // 不循环 → 暂停（位置留在边界），后续帧按「暂停」正常处理。
+                        self.player.apply_command(end_of_project_action(
+                            self.player.is_looping(),
+                            self.player.loop_range(),
+                        ));
+                        // 回卷后位置已经变了，重新算这一段能走多远（下一轮循环会重算）。
+                        continue;
+                    }
+                    let remain = usize::try_from(boundary - position).unwrap_or(usize::MAX);
+                    n = n.min(remain);
+                }
+            }
             self.player
                 .process_block(&mut self.staging[offset * 2..(offset + n) * 2], n);
             offset += n;
@@ -606,13 +633,6 @@ impl RenderCore {
             tap.push_interleaved(&self.staging[..need]);
         }
 
-        let boundary = self.player.playback_end_frame();
-        if boundary > 0 && self.player.position_frames() >= boundary {
-            self.player.apply_command(end_of_project_action(
-                self.player.is_looping(),
-                self.player.loop_range(),
-            ));
-        }
         let shared = &self.shared;
         shared
             .position
@@ -1115,6 +1135,11 @@ mod tests {
         }
     }
 
+    /// 峰值电平（测试用）。
+    fn peak(buffer: &[f32]) -> f32 {
+        buffer.iter().fold(0.0f32, |a, b| a.max(b.abs()))
+    }
+
     fn schedule() -> ScheduledEvents {
         let mut p = Project::new("rt");
         let mut track = Track {
@@ -1257,6 +1282,77 @@ mod tests {
         );
     }
 
+    /// 循环回卷在**同一块里**完成：接缝采样级精确、不越界，回卷点上的音要补发。
+    ///
+    /// 以前是「先渲完整块 → 再判断边界 → Seek」，于是有两个毛病：
+    /// - 边界之后最多一整块的内容会被放出来再硬切（听感上就是接缝处多出来的尾巴 / 顿一下）；
+    /// - 回卷只挪事件游标，区间起点**之前**起音的音永远不再触发（「循环后第一个音消失」）。
+    #[test]
+    fn loop_wraps_inside_one_callback_without_dropping_the_first_note() {
+        let (_tx, rx) = command_queue(8);
+        let mut player = Player::new(schedule(), &PluginRegistry::with_builtins(), 48_000.0, 512);
+        // 区间从第 1 帧开始（音符起点在它之前）：回卷后那个音只能靠补发才听得见。
+        player.apply_command(TransportCommand::SetLoop(true));
+        player.apply_command(TransportCommand::SetLoopRange {
+            start: 1,
+            end: 1_201,
+        });
+        player.apply_command(TransportCommand::Play);
+        let mut core = RenderCore {
+            player,
+            rx,
+            staging: Vec::new(),
+            channels: 2,
+            max_block: 512,
+            scope: Arc::new(ScopeBuffer::new(crate::SCOPE_CAPACITY)),
+            tap: None,
+            status: Arc::new(SharedStatus::new()),
+            shared: SharedTransport::new(),
+        };
+
+        // 一块 2400 帧 = 1201（走到边界）+ 1199（回卷之后）。
+        let mut buffer = vec![0.0f32; 2_400 * 2];
+        core.render(&mut buffer);
+
+        // 位置精确落在「回卷点 + 剩下的帧」：既不多放，也没空档。
+        assert_eq!(core.player.position_frames(), 1_200);
+        assert!(core.player.is_playing(), "循环时不该停");
+        // 两段都必须有声：第二段完全靠「跨过回卷点的音」补发起音。
+        assert!(peak(&buffer[..1_201 * 2]) > 0.01, "第一圈要有声");
+        assert!(
+            peak(&buffer[1_201 * 2..]) > 0.01,
+            "回卷后第一个音必须补发（以前这里整段静音）"
+        );
+    }
+
+    /// 不循环时走到边界**当场**停住：不多渲边界之后的帧，位置精确停在边界上。
+    #[test]
+    fn playback_stops_exactly_at_the_end_without_rendering_past_it() {
+        let (_tx, rx) = command_queue(8);
+        let mut player = Player::new(schedule(), &PluginRegistry::with_builtins(), 48_000.0, 512);
+        let end = player.end_frame();
+        assert_eq!(end, 24_000, "工程正文 1 拍 = 24000 帧");
+        player.apply_command(TransportCommand::Play);
+        let mut core = RenderCore {
+            player,
+            rx,
+            staging: Vec::new(),
+            channels: 2,
+            max_block: 512,
+            scope: Arc::new(ScopeBuffer::new(crate::SCOPE_CAPACITY)),
+            tap: None,
+            status: Arc::new(SharedStatus::new()),
+            shared: SharedTransport::new(),
+        };
+
+        let mut buffer = vec![0.0f32; 24_500 * 2];
+        core.render(&mut buffer);
+        assert_eq!(core.player.position_frames(), end, "位置必须停在边界");
+        assert!(!core.player.is_playing(), "没有循环时到边界即暂停");
+        // 边界之后（第 24000 帧起）必须是静音：以前会多放小半块。
+        assert_eq!(peak(&buffer[end as usize * 2..]), 0.0);
+    }
+
     /// 共享状态的循环开关初始为关，且克隆共享同一份。
     #[test]
     fn shared_transport_loop_flag() {
@@ -1264,6 +1360,48 @@ mod tests {
         assert!(!shared.is_looping());
         shared.looping.store(true, Ordering::Relaxed);
         assert!(shared.clone().is_looping());
+    }
+
+    /// 真机上的循环播放不能把回调卡死：开一个很短的循环，播一会儿，心跳与位置都要动，
+    /// 而且位置必须落在区间内（=真的回卷了，不是一路往前跑，也不是停在边界上）。
+    ///
+    /// 无音频设备的环境（CI）直接跳过——与 `a_live_stream_beats_its_heartbeat` 同一策略。
+    #[test]
+    fn a_live_stream_loops_without_stalling() {
+        let status = Arc::new(SharedStatus::new());
+        let options = RealtimeOptions {
+            max_block: 2048,
+            command_capacity: 64,
+            scope: Arc::new(ScopeBuffer::new(crate::SCOPE_CAPACITY)),
+            status: Arc::clone(&status),
+            meter: None,
+            tap: None,
+        };
+        let Ok(mut host) = AudioHost::start(schedule(), &PluginRegistry::with_builtins(), options)
+        else {
+            return;
+        };
+        // 1 拍 = 24000 帧的工程里循环 4800..9600（0.1 秒一圈）。
+        assert!(host.send(TransportCommand::SetLoopRange {
+            start: 4_800,
+            end: 9_600
+        }));
+        assert!(host.send(TransportCommand::SetLoop(true)));
+        assert!(host.play());
+
+        let beats_before = status.heartbeats();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let beats_after = status.heartbeats();
+        let position = host.position_frames();
+        let playing = host.shared().is_playing();
+        drop(host);
+
+        assert!(beats_after > beats_before, "回调必须还在跑（不能被回卷卡死）");
+        assert!(playing, "循环时应当一直在播");
+        assert!(
+            (4_800..9_600).contains(&position),
+            "回卷后位置必须落在区间内，实际 {position}"
+        );
     }
 
     // 依赖真实音频设备的冒烟测试：在无设备环境（CI）应返回错误而非 panic。

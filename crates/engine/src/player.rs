@@ -87,6 +87,78 @@ fn smooth_gain_step(cur: f32, target: f32, coef: f32) -> f32 {
 /// 也不能在音频线程里给 `Vec` 扩容。容量在构造时预留好。
 const AUDITION_CAPACITY: usize = 64;
 
+/// 「跨过播放头」的音最多补发几个（每条轨）。
+///
+/// 循环回卷 / 播放中途定位之后，起点在新的播放头之前、但还没收尾的音必须重新起音：
+/// 事件游标只保留 `frame >= 新位置` 的事件，这些音的 `NoteOn` 已经算「过去」了，不补发
+/// 就永远不再触发——听感正是「循环之后开头的第一个音没声音」。容量在构造时预留好，
+/// 音频线程里绝不扩容；真的超过（几十个音同时跨过循环点）就丢掉多出来的，绝不卡回调。
+const CHASE_CAPACITY: usize = 64;
+
+/// 回扫跨度表的硬上限（兜底用）。
+///
+/// 正常情况下前缀最大 `end_frame` 会立刻让回扫停下来；只有「几十秒长音 + 极密音符」
+/// 的工程才可能扫到这里。它在音频线程上运行，必须有界。
+const CHASE_SCAN_LIMIT: usize = 4096;
+
+/// 一个音符在时间轴上的绝对跨度（控制侧从定帧事件表里配对出来）。
+///
+/// 只服务于「回卷 / 定位后补发」：`start_frame` 在播放头之前、`end_frame` 仍在之后的音，
+/// 要在新位置的第 0 帧重新起音。`velocity` 取的是原 `NoteOn` 的（可能已被音量折叠过）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NoteSpan {
+    start_frame: u64,
+    end_frame: u64,
+    channel: u8,
+    note: u8,
+    velocity: u8,
+}
+
+/// 从定帧事件表里配对出音符跨度（`NoteOn` → 它自己的 `NoteOff`），按起点升序返回。
+///
+/// 配对规则：同 `(通道, 音高)` 取**最近一个还没收尾**的 `NoteOn`（LIFO）。这正好对应
+/// 同音高重叠的常见写法（连奏 / 自带尾音的音色），也保证一个 `NoteOff` 只关掉一个跨度。
+///
+/// 第二个返回值是 `end_frame` 的前缀最大值：[`Player::fill_chase`] 回扫时一旦它早于播放头，
+/// 更早的跨度就不可能还在响，可以立刻停。
+///
+/// 只在构造播放器时调用（控制侧，允许分配）。
+fn note_spans(events: &[ScheduledMidi]) -> (Vec<NoteSpan>, Vec<u64>) {
+    let mut pending: Vec<NoteSpan> = Vec::new();
+    let mut spans: Vec<NoteSpan> = Vec::new();
+    for event in events {
+        match event.event {
+            MidiEvent::NoteOn { note, velocity } => pending.push(NoteSpan {
+                start_frame: event.frame,
+                end_frame: event.frame,
+                channel: event.channel,
+                note,
+                velocity,
+            }),
+            MidiEvent::NoteOff { note } => {
+                let channel = event.channel;
+                if let Some(index) = pending
+                    .iter()
+                    .rposition(|span| span.note == note && span.channel == channel)
+                {
+                    let mut span = pending.swap_remove(index);
+                    span.end_frame = event.frame.max(span.start_frame);
+                    spans.push(span);
+                }
+            }
+            _ => {}
+        }
+    }
+    spans.sort_unstable_by_key(|span| span.start_frame);
+    let mut running = 0u64;
+    let mut max_end: Vec<u64> = Vec::with_capacity(spans.len());
+    for span in &spans {
+        running = running.max(span.end_frame);
+        max_end.push(running);
+    }
+    (spans, max_end)
+}
+
 /// 把「单音音量」折进力度：**仅**用于不支持 per-note 音量的插件。
 ///
 /// 非折叠插件（如内置合成器、将来支持 Note Expression 的宿主插件）会独立收到 `NoteVolume`；
@@ -613,6 +685,12 @@ struct TrackVoice {
     effects: Vec<Box<dyn Plugin>>,
     events: Vec<ScheduledMidi>,
     cursor: usize,
+    /// 本轨所有音符的跨度表（按 `start_frame` 升序，构造时算好）。
+    spans: Vec<NoteSpan>,
+    /// `spans` 的前缀最大 `end_frame`（与 `spans` 等长）：回扫时用来提前停。
+    span_max_end: Vec<u64>,
+    /// 下一次处理本轨时要在第 0 帧补发的音：`seek` 里填，`process_block` 里消费。
+    chase: Vec<NoteSpan>,
     /// 音频片段（构造时定长；播放时只推进游标）。
     audio: Vec<AudioPlayback>,
     /// 自动化车道（可实时更新）。
@@ -833,12 +911,14 @@ impl Player {
             // 乐器是**可选**的：没挂乐器（或插件缺失）的轨道仍然存在，只为它的音频片段出声。
             let instrument = st.instrument.as_ref();
             // 优先复用搬过来的实例（保住插件内部状态与已打开的界面窗口）；id 变了才新建。
+            let mut reused_instrument = false;
             let mut plugin: Option<Box<dyn Plugin>> = instrument.and_then(|instance| {
                 if let Some(existing) = carried.instruments.remove(&st.track_id) {
                     // 占位不复用：目录扫描完成后再重建时，真插件已经到位，复用占位会把它挡在
                     // 门外（实例建不出来 → 界面句柄登记不上 → 打开界面报「没有可打开的插件界面」）。
                     if !existing.is_placeholder() && existing.descriptor().id == instance.plugin_id
                     {
+                        reused_instrument = true;
                         return Some(existing);
                     }
                     // 占位、或 id 不匹配的旧实例在**控制侧**释放，不带进新播放器。
@@ -850,9 +930,10 @@ impl Player {
             if let (Some(p), Some(instance)) = (plugin.as_mut(), instrument) {
                 p.prepare(sample_rate, max_block);
                 p.set_pitch_bend_range(st.pitch_bend_range);
-                // 先还原**插件自身的状态**（外部插件的内部补丁），再用工程记的参数覆盖。
-                // 状态为空表示「没有可还原的」，跳过即可。
-                if !instance.state.is_empty() {
+                // 只有**新建**的实例才需要 `load_state` 还原工程存的二进制状态；
+                // 复用的活实例本来就带着最新状态（再调 `load_state` 会让 Kontakt 等大插件
+                // 停处理并重载音色库，造成卡顿甚至丢状态）。
+                if !reused_instrument && !instance.state.is_empty() {
                     let _ = p.load_state(&instance.state);
                 }
                 for (id, value) in &instance.params {
@@ -925,7 +1006,7 @@ impl Player {
                     continue;
                 }
                 fx_plugin.prepare(sample_rate, max_block);
-                if !fx.state.is_empty() {
+                if !reuse_chain && !fx.state.is_empty() {
                     let _ = fx_plugin.load_state(&fx.state);
                 }
                 for (id, value) in &fx.params {
@@ -980,12 +1061,18 @@ impl Player {
                     | LaneTarget::ChannelPressure(_) => {}
                 }
             }
+            // 音符跨度表：把定帧事件表里的 NoteOn / NoteOff 配对出来（控制侧一次算完），
+            // 回卷 / 定位时据此补发「跨过播放头」的音。事件已按帧排序，配对按 LIFO 即可。
+            let (spans, span_max_end) = note_spans(&events);
             tracks.push(TrackVoice {
                 track_id: st.track_id,
                 plugin,
                 effects,
                 events,
                 cursor: 0,
+                spans,
+                span_max_end,
+                chase: Vec::with_capacity(CHASE_CAPACITY),
                 audio,
                 lanes,
                 sends: st.sends.clone(),
@@ -1158,7 +1245,13 @@ impl Player {
             scratch_right: vec![0.0; max_block],
             scratch_events: Vec::with_capacity(
                 // +16：seek / 静音后要给 16 条通道各补一条弯音归零；+160：首块 RPN 0,6 / RPN 0,0（16 通道）。
-                max_track_events.max(64) + AUDITION_CAPACITY + max_cc_lanes + 16 + 160,
+                // +CHASE_CAPACITY：回卷 / 定位后补发的跨过播放头的音。
+                max_track_events.max(64)
+                    + AUDITION_CAPACITY
+                    + max_cc_lanes
+                    + 16
+                    + 160
+                    + CHASE_CAPACITY,
             ),
             audition: Vec::with_capacity(AUDITION_CAPACITY),
             yield_sink,
@@ -1247,7 +1340,12 @@ impl Player {
         self.next_beat = beat.ceil() as i64;
     }
 
-    /// 定位到指定帧：重置所有插件并重算事件游标（已在播放中的音符不会被重新触发）。
+    /// 定位到指定帧：重置所有插件并重算事件游标。
+    ///
+    /// **跨过新位置的音会被补发**（见 [`Player::fill_chase`]）：起点在新的播放头之前、
+    /// 但还没收尾的音，要在新位置的第 0 帧重新起音。不补发的话它们的 `NoteOn` 已经算
+    /// 「过去」了——事件游标只保留 `frame >= 新位置` 的事件，而这些音在循环回卷之后
+    /// **每一圈**都不会再响（听感就是「循环之后开头的第一个音消失」）。
     pub fn seek(&mut self, frame: u64) {
         self.position = frame;
         self.tempo_cursor = self
@@ -1269,6 +1367,7 @@ impl Player {
             for d in track.send_pdc.iter_mut() {
                 d.reset();
             }
+            track.chase.clear();
             // 音频片段的游标同样要跟着播放头重算，否则定位后片段会错位。
             for playback in track.audio.iter_mut() {
                 playback.cursor = audio_cursor(&playback.clip, frame);
@@ -1281,6 +1380,57 @@ impl Player {
             d.reset();
         }
         self.snap_gain_smoothers();
+        self.fill_chase();
+    }
+
+    /// 填「第 0 帧要补发的音」：起点在播放头之前、收尾仍在之后的音。
+    ///
+    /// 循环播放的无缝性靠这一步：回卷只是把游标挪到 `loop_start`，而游标只认
+    /// `frame >= loop_start` 的事件——凡是**在循环点之前起音**的音（正拍上差一个采样也算，
+    /// 扫弦 / 手感偏移也一样），它的 `NoteOn` 永远不会再发，`NoteOff` 却照发。补发之后，
+    /// 那个音在新一圈的第 0 帧重新起音，`NoteOff` 照旧由时间轴送出，听起来是连续的。
+    ///
+    /// 只补**最后起音**的那个：同 `(通道, 音高)` 上更早的跨度已经被后来的同音盖住，
+    /// 补两次只会让插件收到重复的 `NoteOn`。
+    ///
+    /// 实时安全：只读预计算的跨度表，往预分配的 `chase` 里 push；回扫有硬上限，不分配。
+    fn fill_chase(&mut self) {
+        let frame = self.position;
+        for track in self.tracks.iter_mut() {
+            track.chase.clear();
+            // 不可听的轨道不补发：它的声部本来就要被收掉，补发了也听不到，
+            // 反而会在解除静音时冒出一个过时的音。
+            if !track.audible || track.spans.is_empty() {
+                continue;
+            }
+            // 起点严格早于播放头的跨度，最后一个候选的下标。
+            let mut index = track.spans.partition_point(|span| span.start_frame < frame);
+            let mut scanned = 0usize;
+            while index > 0 && scanned < CHASE_SCAN_LIMIT {
+                let slot = index - 1;
+                // 前缀最大 end 都已经不在播放头之后 → 更早的跨度不可能还在响。
+                if track.span_max_end[slot] <= frame {
+                    break;
+                }
+                let span = track.spans[slot];
+                index -= 1;
+                scanned += 1;
+                if span.end_frame <= frame {
+                    continue;
+                }
+                if track
+                    .chase
+                    .iter()
+                    .any(|other| other.channel == span.channel && other.note == span.note)
+                {
+                    continue;
+                }
+                if track.chase.len() >= CHASE_CAPACITY {
+                    break;
+                }
+                track.chase.push(span);
+            }
+        }
     }
 
     /// 重新计算各轨的可听性与左右增益，并更新总输出。
@@ -1373,6 +1523,11 @@ impl Player {
                     d.reset();
                 }
             }
+            // 不可听时不留补发：等它恢复可听，那个播放头早就过去了（补发会冒出一个
+            // 没头没尾的音）。
+            if !want {
+                track.chase.clear();
+            }
             track.audible = want;
             // 自动化**覆盖**推子值（读取模式）：有曲线的参数以曲线为准。
             // 拆字段借用：车道只读、插件实例可变，两者是不同字段，可以同时借。
@@ -1446,6 +1601,8 @@ impl Player {
             for d in track.send_pdc.iter_mut() {
                 d.reset();
             }
+            // 补发列表跟着静音一起丢：声部都收掉了，再补发只会冒出一个没头没尾的音。
+            track.chase.clear();
         }
         for d in self.key_pdc.iter_mut() {
             d.reset();
@@ -1887,6 +2044,23 @@ impl Player {
                         frame: 0,
                         channel,
                         event: MidiEvent::PitchBend { cents: 0 },
+                    });
+                }
+            }
+            // 回卷 / 定位跨过来的音：在新位置的第 0 帧补发 NoteOn。
+            //
+            // 这是「无缝循环」缺一不可的一步：`seek` 只把游标挪到新的播放头，起点在它之前
+            // 的音就再也收不到 NoteOn 了（游标只认 `frame >= 播放头` 的事件）。补发放在
+            // 弯音归零之后、时间轴事件之前——同一帧里先归零弯音，再起音。
+            if playing && track.audible && !track.chase.is_empty() {
+                for span in track.chase.drain(..) {
+                    scratch_events.push(TimedMidiEvent {
+                        frame: 0,
+                        channel: span.channel,
+                        event: MidiEvent::NoteOn {
+                            note: span.note,
+                            velocity: span.velocity,
+                        },
                     });
                 }
             }
@@ -2836,6 +3010,86 @@ mod tests {
         );
     }
 
+    /// 复用搬过来的乐器实例时，绝不能再对它调 `load_state`：活实例本来就带着最新状态，
+    /// 对采样器类插件重复 `load_state` 会停用组件并重新加载音色。
+    #[test]
+    fn reused_carried_instrument_skips_load_state() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SpyPlugin {
+            loaded: Arc<AtomicBool>,
+        }
+        impl Plugin for SpyPlugin {
+            fn descriptor(&self) -> PluginDescriptor {
+                PluginDescriptor {
+                    id: "test.spy".into(),
+                    name: "Spy".into(),
+                    kind: PluginKind::Instrument,
+                    io: IoLayout {
+                        inputs: 0,
+                        outputs: 2,
+                    },
+                    capabilities: Default::default(),
+                }
+            }
+            fn params(&self) -> Vec<ParamInfo> {
+                Vec::new()
+            }
+            fn get_param(&self, _id: &ParamId) -> Option<f32> {
+                None
+            }
+            fn set_param(&mut self, _id: &ParamId, _value: f32) {}
+            fn prepare(&mut self, _sample_rate: f64, _block_size: usize) {}
+            fn reset(&mut self) {}
+            fn process(
+                &mut self,
+                _ctx: &ProcessContext,
+                _audio: &mut [&mut [f32]],
+                _events: &[TimedMidiEvent],
+            ) {
+            }
+            fn save_state(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn load_state(&mut self, _state: &[u8]) -> Result<(), PluginError> {
+                self.loaded.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let loaded = Arc::new(AtomicBool::new(false));
+        let registry = PluginRegistry::new();
+        let mut carried = ReusableInstances::default();
+        carried.instruments.insert(
+            TrackId(1),
+            Box::new(SpyPlugin {
+                loaded: Arc::clone(&loaded),
+            }),
+        );
+
+        let mut p = project();
+        p.tracks[0].instrument = Some(PluginInstance {
+            plugin_id: "test.spy".into(),
+            params: Default::default(),
+            state: vec![1, 2, 3, 4],
+            enabled: true,
+            sidechain: None,
+        });
+        let schedule = ScheduledEvents::from_project(&p, 48_000.0);
+        let _player = Player::with_carried(
+            schedule,
+            &registry,
+            48_000.0,
+            512,
+            carried,
+            super::empty_yield_sink(),
+        );
+        assert!(
+            !loaded.load(Ordering::SeqCst),
+            "复用的乐器实例不应当再次调用 load_state"
+        );
+    }
+
     /// 回调收到 `YieldInstances` 时把实例交出来——这是「跨重建保住实例」的通道。
     #[test]
     fn yield_instances_hands_the_live_instances_back() {
@@ -3267,6 +3521,141 @@ mod tests {
         player.process_block(&mut out, 512);
         assert!(out.iter().all(|s| *s == 0.0));
         assert_eq!(player.position_frames(), 20_512);
+    }
+
+    /// 定位 / 回卷跨过音符：起点在播放头之前、还没收尾的音必须在第 0 帧补发 `NoteOn`。
+    ///
+    /// 这是「循环之后开头的第一个音没声音」的回归测试：回卷只是把事件游标挪到区间起点，
+    /// 而游标只认 `frame >= 起点` 的事件——起点之前起音的音本来只会被时间轴扫过一次，
+    /// 之后每一圈都收不到 `NoteOn`（`NoteOff` 却照发），听感就是那个音永远消失。
+    #[test]
+    fn seek_retriggers_notes_that_straddle_the_new_position() {
+        struct NoteRecorder {
+            log: Arc<Mutex<Vec<(u32, MidiEvent)>>>,
+        }
+
+        impl Plugin for NoteRecorder {
+            fn descriptor(&self) -> PluginDescriptor {
+                PluginDescriptor {
+                    id: "test.notes".into(),
+                    name: "Note Recorder".into(),
+                    kind: PluginKind::Instrument,
+                    io: IoLayout {
+                        inputs: 0,
+                        outputs: 2,
+                    },
+                    capabilities: Default::default(),
+                }
+            }
+            fn params(&self) -> Vec<ParamInfo> {
+                Vec::new()
+            }
+            fn get_param(&self, _id: &ParamId) -> Option<f32> {
+                None
+            }
+            fn set_param(&mut self, _id: &ParamId, _value: f32) {}
+            fn prepare(&mut self, _sample_rate: f64, _block_size: usize) {}
+            fn reset(&mut self) {}
+            fn process(
+                &mut self,
+                _ctx: &ProcessContext,
+                _audio: &mut [&mut [f32]],
+                events: &[TimedMidiEvent],
+            ) {
+                let mut log = self.log.lock().unwrap();
+                for event in events {
+                    if matches!(
+                        event.event,
+                        MidiEvent::NoteOn { .. } | MidiEvent::NoteOff { .. }
+                    ) {
+                        log.push((event.frame, event.event));
+                    }
+                }
+            }
+            fn save_state(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn load_state(&mut self, _state: &[u8]) -> Result<(), PluginError> {
+                Ok(())
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&log);
+        let mut registry = PluginRegistry::new();
+        registry.register("test.notes", move |_track, _slot| {
+            Box::new(NoteRecorder {
+                log: Arc::clone(&sink),
+            })
+        });
+
+        // 120 BPM → 1 拍 = 0.5 s = 24000 帧。一个第 0 拍起、长 2 拍（0..48000）的音。
+        let mut p = Project::new("p");
+        p.transport.tempo = 120.0;
+        let mut track = tone_track(1, "T", 255);
+        track.instrument = Some(PluginInstance {
+            plugin_id: "test.notes".into(),
+            params: Default::default(),
+            state: vec![],
+            enabled: true,
+            sidechain: None,
+        });
+        track.clips.push(Clip {
+            id: ClipId(1),
+            start: 0.0,
+            length: 4.0,
+            notes: vec![Note {
+                id: 0,
+                channel: None,
+                pressure: None,
+                pitch: 69,
+                start: 0.0,
+                duration: 2.0,
+                velocity: 100,
+                volume: 127,
+                offset: 0.0,
+                legato: false,
+                expr: crate::model::PitchExpression::NONE,
+                lyric: None,
+            }],
+            audio: None,
+        });
+        p.tracks.push(track);
+
+        let schedule = ScheduledEvents::from_project(&p, 48_000.0);
+        let mut player = Player::new(schedule, &registry, 48_000.0, 512);
+
+        // 定位到音符中间（第 1 拍 = 24000 帧）：这个音必须被补发。
+        player.apply_command(TransportCommand::Seek { frame: 24_000 });
+        player.apply_command(TransportCommand::Play);
+        let mut out = vec![0.0f32; 512 * 2];
+        player.process_block(&mut out, 512);
+        {
+            let log = log.lock().unwrap();
+            assert!(
+                log.iter().any(|(frame, event)| *frame == 0
+                    && matches!(
+                        event,
+                        MidiEvent::NoteOn {
+                            note: 69,
+                            velocity: 100
+                        }
+                    )),
+                "跨过播放头的音必须在第 0 帧补发，实际收到 {log:?}"
+            );
+            assert!(
+                !log
+                    .iter()
+                    .any(|(_, event)| matches!(event, MidiEvent::NoteOff { .. })),
+                "补发不能顺手把 NoteOff 提前发出去"
+            );
+        }
+
+        // 定位到音符已经收尾之后：不该补发（否则会冒出一个没头没尾的音）。
+        log.lock().unwrap().clear();
+        player.apply_command(TransportCommand::Seek { frame: 60_000 });
+        player.process_block(&mut out, 512);
+        assert!(log.lock().unwrap().is_empty(), "已经收尾的音不该补发");
     }
 
     #[test]

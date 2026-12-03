@@ -322,7 +322,8 @@ pub fn load_catalog_plugin_with_editor_mode(
     match entry.format.as_str() {
         "vst3" => {
             let plugin = load_vst3_plugin(&entry.path, isolate_vst3)?;
-            let hosted = Vst3HostedPlugin::from_loaded(entry.id.clone(), plugin);
+            let module = (!isolate_vst3).then(|| entry.path.clone());
+            let hosted = Vst3HostedPlugin::from_loaded_with_module(entry.id.clone(), plugin, module);
             let handle = hosted.editor_handle();
             Ok((Box::new(hosted), Some(EditorHandle::Vst3(handle))))
         }

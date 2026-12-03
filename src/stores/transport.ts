@@ -163,10 +163,17 @@ export const useTransportStore = defineStore("transport", () => {
       : i18n.t("transport.rangeLabel", { start: first, end: last });
   });
 
-  /** 拍 → 帧（与后端分段换算同一套）。 */
+  /**
+   * 拍 → 帧（与后端分段换算同一套）。
+   *
+   * **取整方向必须和后端一致**：引擎的 `ScheduledEvents::to_frame` 是 `(...) as u64`
+   * （向下取整），这里用 `Math.round` 会让同一个拍点在两边差 1 帧。循环区间起点因此
+   * 可能比区间内第一个音符**晚一个采样**，那个音在回卷后就再也收不到 NoteOn
+   * （听感：循环之后开头的第一个音没声音）。统一用 floor。
+   */
   function beatsToFrames(beats: number): number {
     if (!Number.isFinite(beats) || beats <= 0) return 0;
-    return Math.round(beatsToSeconds(beats, transportSettings.value) * effectiveSampleRate.value);
+    return Math.floor(beatsToSeconds(beats, transportSettings.value) * effectiveSampleRate.value);
   }
 
   function applySnapshot(snapshot: TransportSnapshot): void {

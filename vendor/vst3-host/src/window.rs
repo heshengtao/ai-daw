@@ -205,13 +205,18 @@ impl PluginWindow {
             .info()
             .clone();
 
-        // Try to get editor size
+        // Windows avoids probing `get_editor_size()` before `open_editor()`: doing so creates
+        // and destroys a throwaway `IPlugView` (~3s extra UI initialization in Kontakt 8), and
+        // `open_editor()` attaches into a hidden HWND that is resized right after attach below.
+        #[cfg(not(target_os = "windows"))]
         let (width, height) = self
             .plugin
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get_editor_size()
             .unwrap_or((800, 600));
+        #[cfg(target_os = "windows")]
+        let (width, height) = (960, 640);
 
         // Create native window
         #[cfg(target_os = "macos")]
@@ -358,7 +363,35 @@ impl PluginWindow {
                 }
                 match plugin.open_editor(window_handle) {
                     Ok(()) => {
+                        let initial_size = plugin
+                            .take_editor_resize_request()
+                            .or_else(|| plugin.attached_editor_size().ok().flatten());
                         drop(plugin);
+                        if let Some((w, h)) = initial_size {
+                            if w > 0 && h > 0 {
+                                let mut rect = RECT {
+                                    left: 0,
+                                    top: 0,
+                                    right: w,
+                                    bottom: h,
+                                };
+                                winapi::um::winuser::AdjustWindowRectEx(
+                                    &mut rect,
+                                    WS_OVERLAPPEDWINDOW,
+                                    0,
+                                    0,
+                                );
+                                SetWindowPos(
+                                    hwnd,
+                                    ptr::null_mut(),
+                                    0,
+                                    0,
+                                    rect.right - rect.left,
+                                    rect.bottom - rect.top,
+                                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
                         ShowWindow(hwnd, SW_SHOW);
                         UpdateWindow(hwnd);
                         self.native_window = Some(hwnd);

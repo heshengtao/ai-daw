@@ -128,6 +128,8 @@ export const usePluginsStore = defineStore("plugins", () => {
   const soundfonts = ref<SoundFontEntry[]>([]);
   /** 参数表缓存（内置预填 + 外部懒加载）。 */
   const params = reactive<Record<string, ParamSpec[]>>({ ...BUILTIN_PARAMS });
+  /** 正在进行中的参数表请求（去重，防止 EditView / PluginEditorPane 同时并发多次实例化）。 */
+  const inFlightParams = new Map<string, Promise<void>>();
 
   const external = computed<PluginInfo[]>(() => scanned.value.map(toInfo));
   const soundfontPlugins = computed<PluginInfo[]>(() =>
@@ -165,18 +167,26 @@ export const usePluginsStore = defineStore("plugins", () => {
     return params[canonicalPluginId(pluginId)] ?? [];
   }
 
-  /** 确保某个插件的参数表已加载（外部插件会向后端要一次）。 */
+  /** 确保某个插件的参数表已加载（外部插件会向后端要一次，并发请求复用同一个 Promise）。 */
   async function ensureParams(pluginId: string | undefined | null): Promise<void> {
     if (!pluginId) return;
     const id = canonicalPluginId(pluginId);
     if (params[id]) return;
-    try {
-      const raw = await pluginParams(id);
-      params[id] = raw.map(toSpec);
-    } catch {
-      // 加载失败就记成空表，避免每次都重试。
-      params[id] = [];
-    }
+    const pending = inFlightParams.get(id);
+    if (pending) return pending;
+    const task = (async () => {
+      try {
+        const raw = await pluginParams(id);
+        params[id] = raw.map(toSpec);
+      } catch {
+        // 加载失败就记成空表，避免每次都重试。
+        params[id] = [];
+      } finally {
+        inFlightParams.delete(id);
+      }
+    })();
+    inFlightParams.set(id, task);
+    return task;
   }
 
   /** 拉取一次插件目录与被跳过的插件。 */

@@ -23,10 +23,6 @@ export function isBuiltinEffect(pluginId: string | undefined | null): boolean {
   return !!pluginId && BUILTIN_EFFECT_IDS.includes(canonicalPluginId(pluginId));
 }
 
-/** 开窗口的尝试次数与间隔：够覆盖一次播放器重建，又不至于让用户干等。 */
-const OPEN_ATTEMPTS = 12;
-const OPEN_RETRY_MS = 120;
-
 export function usePluginInterface() {
   const store = useProjectStore();
   const plugins = usePluginsStore();
@@ -67,31 +63,14 @@ export function usePluginInterface() {
       return;
     }
 
-    let lastError = "";
-    for (let attempt = 0; attempt < OPEN_ATTEMPTS; attempt += 1) {
-      try {
-        await openPluginWindow(trackId, plugins.name(pluginId));
-        return;
-      } catch (err) {
-        lastError = String(err);
-        await new Promise((resolve) => setTimeout(resolve, OPEN_RETRY_MS));
-      }
+    // 后端 `open_slot_editor` 会等待目标插件的句柄就绪后再开窗，无需前端反复轮询。
+    try {
+      await openPluginWindow(trackId, plugins.name(pluginId));
+    } catch (err) {
+      layout.notify(t("panel.editorUnavailable", { error: String(err) }));
     }
-    // 把最后一次的真实原因带出来：「引擎还没装载好」和「这里没有原生窗口」是两回事。
-    layout.notify(t("panel.editorUnavailable", { error: lastError }));
   }
 
-  /**
-   * 打开**效果器**的界面。
-   *
-   * 三种落点，按「插件能提供什么」择优：
-   * - **自带原生界面的外部效果器**（VST3 / CLAP）：开它自己的独立窗口，对着正在发声的实例，
-   *   界面里的改动实时作用于声音；
-   * - **内置效果器**：开我们自己的面板窗口；
-   * - **没有原生界面的外部效果器**：同样开独立窗口，只是里面是参数表——不占用侧边栏。
-   *
-   * 浏览器预览里没有独立窗口，一律退回侧边栏。
-   */
   /**
    * 打开效果器的原生界面。
    *
@@ -102,20 +81,14 @@ export function usePluginInterface() {
     trackId: number,
     pluginId: string,
   ): Promise<PluginGuiStream | null> {
-    // 自带原生界面的**外部**效果器：开它自己的窗口 / 远程界面（复用「等引擎装载」重试）。
+    // 自带原生界面的**外部**效果器：开它自己的窗口 / 远程界面（后端负责等实例就绪）。
     if (!isBuiltinEffect(pluginId) && plugins.info(pluginId)?.hasEditor) {
-      let lastError = "";
-      for (let attempt = 0; attempt < OPEN_ATTEMPTS; attempt += 1) {
-        try {
-          return await openEffectPluginWindow(trackId, pluginId, plugins.name(pluginId));
-        } catch (err) {
-          lastError = String(err);
-          await new Promise((resolve) => setTimeout(resolve, OPEN_RETRY_MS));
-        }
+      try {
+        return await openEffectPluginWindow(trackId, pluginId, plugins.name(pluginId));
+      } catch (err) {
+        layout.notify(t("panel.editorUnavailable", { error: String(err) }));
+        return null;
       }
-      // 浏览器预览（没有引擎）里没有独立窗口：退回侧边栏面板。
-      layout.notify(t("panel.editorUnavailable", { error: lastError }));
-      return null;
     }
 
     // 内置效果器，以及没有自带界面的外部效果器：开我们自己的参数窗口。

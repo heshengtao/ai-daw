@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::Serialize;
-use crate::tauri_api::{AppHandle, Emitter, State};
+use crate::tauri_api::{AppHandle, Emitter, Manager, State};
 use tokio_util::sync::CancellationToken;
 
 use ai_daw_engine::event::Actor;

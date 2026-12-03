@@ -11451,8 +11451,13 @@ mod tests {
         let rt_unconfirmed: InstallRuntimeArgs =
             serde_json::from_str(r#"{"id": "ort-cpu"}"#).unwrap();
         assert!(!rt_unconfirmed.confirm);
-        let err = tools::install_runtime(&AppHandle::default(), rt_unconfirmed).unwrap_err();
-        assert!(err.contains("confirm=true"), "{err}");
+        // 只有无头构建才有 `AppHandle::default()`：真实 Tauri 的句柄必须来自运行中的 app，
+        // 所以这一段断言只在 `--no-default-features`（CI 跑的那套）下执行。
+        #[cfg(not(feature = "desktop"))]
+        {
+            let err = tools::install_runtime(&AppHandle::default(), rt_unconfirmed).unwrap_err();
+            assert!(err.contains("confirm=true"), "{err}");
+        }
     }
 
     #[test]

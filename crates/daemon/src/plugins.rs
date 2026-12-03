@@ -3,7 +3,8 @@
 //! 扫描很慢，所以目录在启动时后台扫描一次、并缓存到磁盘；音频线程按 id 懒加载插件。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use ai_daw_engine::model::Project;
 use ai_daw_engine::registry::{missing_plugin, PluginRegistry, PluginSlot};
@@ -52,6 +53,109 @@ fn remember_loaded(plugin_id: &str, plugin: &dyn ai_daw_plugin_api::Plugin) {
 /// 取已加载插件的静态信息（没加载过时返回 `None`，调用方才去建临时实例）。
 pub fn loaded_info(plugin_id: &str) -> Option<Arc<LoadedPlugin>> {
     loaded().lock().unwrap().get(plugin_id).map(Arc::clone)
+}
+
+/// 记下某个已加载插件的参数表与描述符（供 `plugin_params_with` 等只读路径复用）。
+pub(crate) fn remember_loaded_plugin(plugin_id: &str, plugin: &dyn ai_daw_plugin_api::Plugin) {
+    remember_loaded(plugin_id, plugin);
+}
+
+type LoadingSignal = Arc<(Mutex<bool>, Condvar)>;
+
+fn loading_plugins() -> &'static Mutex<HashMap<String, LoadingSignal>> {
+    static LOADING: OnceLock<Mutex<HashMap<String, LoadingSignal>>> = OnceLock::new();
+    LOADING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 正在加载某件插件的守卫：退出作用域时自动唤醒所有等待该 `plugin_id` 的调用方。
+///
+/// 用来把「音频线程刚在加载 Kontakt 8」与「前端 `ensureParams` 并发来查参数表」合并成
+/// 一次实例化——否则同一条模块线程上会排队建两三次 5–8 秒的 Kontakt 8 实例。
+pub(crate) struct LoadGuard {
+    plugin_id: String,
+    signal: LoadingSignal,
+}
+
+impl Drop for LoadGuard {
+    fn drop(&mut self) {
+        if let Ok(mut done) = self.signal.0.lock() {
+            *done = true;
+            self.signal.1.notify_all();
+        }
+        if let Ok(mut map) = loading_plugins().lock() {
+            if map
+                .get(&self.plugin_id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.signal))
+            {
+                map.remove(&self.plugin_id);
+            }
+        }
+    }
+}
+
+/// 登记「`plugin_id` 正在加载」并返回作用域守卫。
+pub(crate) fn begin_loading(plugin_id: &str) -> LoadGuard {
+    let signal = Arc::new((Mutex::new(false), Condvar::new()));
+    if let Ok(mut map) = loading_plugins().lock() {
+        map.insert(plugin_id.to_string(), Arc::clone(&signal));
+    }
+    LoadGuard {
+        plugin_id: plugin_id.to_string(),
+        signal,
+    }
+}
+
+/// 若另一条线程正在加载 `plugin_id`，等待它完成（最多 `timeout`）。
+pub fn wait_if_loading(plugin_id: &str, timeout: Duration) {
+    let Some(signal) = loading_plugins()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(plugin_id).cloned())
+    else {
+        return;
+    };
+    let Ok(mut done) = signal.0.lock() else {
+        return;
+    };
+    let deadline = Instant::now() + timeout;
+    while !*done {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok((guard, _)) = signal.1.wait_timeout(done, remaining) else {
+            break;
+        };
+        done = guard;
+    }
+}
+
+fn load_errors() -> &'static Mutex<HashMap<(u64, PluginSlot, String), String>> {
+    static ERRORS: OnceLock<Mutex<HashMap<(u64, PluginSlot, String), String>>> = OnceLock::new();
+    ERRORS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn clear_load_error(track: u64, slot: PluginSlot, plugin_id: &str) {
+    if let Ok(mut map) = load_errors().lock() {
+        map.remove(&(track, slot, plugin_id.to_string()));
+    }
+}
+
+fn record_load_error(track: u64, slot: PluginSlot, plugin_id: &str, reason: String) {
+    if let Ok(mut map) = load_errors().lock() {
+        map.insert((track, slot, plugin_id.to_string()), reason);
+    }
+}
+
+/// 读取某条轨道槽位最近一次加载指定插件失败的原因（如有）。
+pub fn load_error(track: u64, slot: PluginSlot, plugin_id: &str) -> Option<String> {
+    load_errors()
+        .lock()
+        .ok()?
+        .get(&(track, slot, plugin_id.to_string()))
+        .cloned()
 }
 
 /// 依据扫描目录构建注册表：内置合成器 + 外部插件工厂 + 缺失占位。
@@ -116,7 +220,9 @@ fn build_registry_with(
             // 上次把加载线程卡死过的插件：这一轮直接静音占位，**绝不再陪它卡一次**。
             // 用户点「重新扫描插件」会清空隔离名单，修好之后立刻重试。
             if !isolate_vst3 {
+                clear_load_error(track.0, slot, &plugin_id);
                 if let Some(blocked) = crate::quarantine::get(&entry.path) {
+                    record_load_error(track.0, slot, &plugin_id, blocked.reason.clone());
                     crate::logging::info(format!(
                         "插件「{display_name}」已隔离，跳过加载：{}（重新扫描插件可重试）",
                         blocked.reason
@@ -131,6 +237,7 @@ fn build_registry_with(
                 }
             }
 
+            let _load_guard = (!isolate_vst3).then(|| begin_loading(&plugin_id));
             let loaded = if isolate_vst3 {
                 ai_daw_host_vst3::load_catalog_plugin_with_editor_mode(&entry, true)
             } else {
@@ -158,6 +265,9 @@ fn build_registry_with(
                     plugin
                 }
                 Err(err) => {
+                    if !isolate_vst3 {
+                        record_load_error(track.0, slot, &plugin_id, err.to_string());
+                    }
                     // 超时 = 插件卡死：记进隔离名单，下次启动不再为它等待。
                     if matches!(err, HostError::Timeout(_)) && !isolate_vst3 {
                         crate::quarantine::note(

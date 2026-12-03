@@ -64,8 +64,12 @@ const COMMAND_CAPACITY: usize = 256;
 
 /// 控制侧 → 音频线程 的消息。
 enum AudioMessage {
-    /// 装载（或重新装载）工程：重建播放器，并尽量保留播放位置与播放状态。
+    /// 装载（或重新装载）工程：重建播放器，尽量保留同 id 的活实例与播放状态。
     Load(Box<Project>),
+    /// 整体替换工程（打开工程 / 导入 / 新建 / 恢复历史）：丢弃全部旧实例，不复用。
+    LoadFresh(Box<Project>),
+    /// 装载工程并强制丢弃指定轨道的旧实例（应用音色记忆时需重新加载二进制状态）。
+    LoadReplacingTrack(Box<Project>, TrackId),
     /// 一条传输/混音命令。
     Command(TransportCommand),
     /// 插件目录有更新（启动时后台扫描完成）：重建注册表并重新装载当前工程。
@@ -83,6 +87,11 @@ enum AudioMessage {
     StartRecording(Sender<Result<(), String>>),
     /// 结束录制并把采集内容交回（`None` = 没录到东西）。
     StopRecording(Sender<Option<DecodedAudio>>),
+    /// 退出前的有序停机：在**本线程**释放宿主（连同播放器里的插件实例），然后结束线程。
+    ///
+    /// 插件实例必须在创建它的线程上析构；宿主住在音频线程，所以「释放」这一步要在这里做，
+    /// 控制侧收到回复时实例已经放干净了（见 [`AudioEngine::shutdown`]）。
+    Shutdown(Sender<()>),
 }
 
 /// 虚拟时钟的采样率与声道数（与网页播放器的偏好一致）。
@@ -227,11 +236,43 @@ impl AudioEngine {
         let _ = self.tx.send(AudioMessage::Load(Box::new(project.clone())));
     }
 
+    /// 整体替换工程：丢弃全部旧插件实例并重新装载。
+    pub fn load_fresh(&self, project: &Project) {
+        let _ = self
+            .tx
+            .send(AudioMessage::LoadFresh(Box::new(project.clone())));
+    }
+
+    /// 装载工程并强制丢弃 `track` 上的旧插件实例（让新状态从头加载）。
+    pub fn load_dropping_track(&self, project: &Project, track: TrackId) {
+        let _ = self.tx.send(AudioMessage::LoadReplacingTrack(
+            Box::new(project.clone()),
+            track,
+        ));
+    }
+
     /// 重新探测输出设备并重建宿主（界面上的「重试」按钮）。
     ///
     /// 由 `retry_audio` Tauri 命令调用：设备被拔掉后再插回，用户无需重启应用。
     pub fn retry_audio(&self) {
         let _ = self.tx.send(AudioMessage::Retry);
+    }
+
+    /// 退出前的有序停机：让音频线程**在自己这条线程上**释放宿主（连同播放器里的插件
+    /// 实例），并等它确认（有界等待）。
+    ///
+    /// 为什么必须等：VST3 / Qt 插件（Kontakt 8 是典型）只能在自己的线程上析构，否则会先报
+    /// `QObject::~QObject: Timers cannot be stopped from another thread`，随后整个进程
+    /// 0xC0000005——用户看到的就是「正常关窗，退出时却崩了」。这条消息把「释放实例」变成
+    /// 一次有回复的、有顺序的握手，进程退出时 Qt 手里就没有活着的插件对象了。
+    ///
+    /// 返回 `true` = 已确认释放；`false` = 线程已经退出或超时（调用方照常继续退出）。
+    pub fn shutdown(&self, timeout: std::time::Duration) -> bool {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(AudioMessage::Shutdown(tx)).is_err() {
+            return false;
+        }
+        matches!(rx.recv_timeout(timeout), Ok(()))
     }
 
     /// 选择输出设备（`None` = 跟随系统默认设备）；音频线程会立刻重建宿主。
@@ -953,6 +994,69 @@ fn run_audio_thread(
                 // 用户/工程触发的重建是全新开始，退避清零。
                 stall_backoff = 0;
             }
+            Ok(AudioMessage::LoadFresh(project)) => {
+                current = Some((*project).clone());
+                let was_playing = shared.is_playing();
+                let frame = shared.position_frames();
+                drop(host.take());
+                host = rebuild(
+                    &current,
+                    &catalog,
+                    &editor_handles,
+                    &assets,
+                    output_device.as_deref(),
+                    &shared,
+                    &status,
+                    &sample_rate,
+                    &available,
+                    &error,
+                    &scope,
+                    &meter,
+                    &web_tap,
+                    false,
+                    ReusableInstances::default(),
+                    &virtual_output,
+                );
+                restore_transport(&mut host, frame, was_playing);
+                signature = output_signature(output_device.as_deref());
+                pending_signature = None;
+                last_beats = status.heartbeats();
+                stalled_polls = 0;
+                stall_backoff = 0;
+            }
+            Ok(AudioMessage::LoadReplacingTrack(project, target_track)) => {
+                current = Some((*project).clone());
+                let was_playing = shared.is_playing();
+                let frame = shared.position_frames();
+                let mut carried = take_usable_instances(&mut host, &available, &status);
+                carried.instruments.remove(&target_track);
+                carried.effects.remove(&target_track);
+                drop(host.take());
+                host = rebuild(
+                    &current,
+                    &catalog,
+                    &editor_handles,
+                    &assets,
+                    output_device.as_deref(),
+                    &shared,
+                    &status,
+                    &sample_rate,
+                    &available,
+                    &error,
+                    &scope,
+                    &meter,
+                    &web_tap,
+                    false,
+                    carried,
+                    &virtual_output,
+                );
+                restore_transport(&mut host, frame, was_playing);
+                signature = output_signature(output_device.as_deref());
+                pending_signature = None;
+                last_beats = status.heartbeats();
+                stalled_polls = 0;
+                stall_backoff = 0;
+            }
             Ok(AudioMessage::Retry) => {
                 let was_playing = shared.is_playing();
                 let frame = shared.position_frames();
@@ -1174,6 +1278,13 @@ fn run_audio_thread(
                 if stalled_dead {
                     stall_backoff += 1;
                 }
+            }
+            // 退出前的有序停机：宿主在本线程释放（播放器里的插件实例随之析构），
+            // 释放完再回复，控制侧据此确认「可以退出了」。
+            Ok(AudioMessage::Shutdown(reply)) => {
+                drop(host.take());
+                let _ = reply.send(());
+                break;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }

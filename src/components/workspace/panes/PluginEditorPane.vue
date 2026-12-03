@@ -53,6 +53,8 @@ const instrumentParams = computed(() =>
 
 /** 该插件的原生界面是否开着（独立窗口）。 */
 const editorOpen = ref(false);
+/** 正在开关原生界面（避免 Kontakt 等慢插件开窗期间重复点击并发派发）。 */
+const editorBusy = ref(false);
 
 /**
  * 容器里的"远程界面"：没有窗口系统时后端会把插件界面编码成帧流，
@@ -87,7 +89,8 @@ async function refreshEditorOpen(): Promise<void> {
 
 async function toggleEditorWindow(): Promise<void> {
   const t = track.value;
-  if (!t) return;
+  if (!t || editorBusy.value) return;
+  editorBusy.value = true;
   try {
     if (editorOpen.value || editorStream.value) {
       await closePluginWindow(t.id);
@@ -106,6 +109,8 @@ async function toggleEditorWindow(): Promise<void> {
     }
   } catch (err) {
     layout.notify(`插件界面：${String(err)}`);
+  } finally {
+    editorBusy.value = false;
   }
 }
 
@@ -290,6 +295,7 @@ async function commitEffectMany(index: number, params: Record<string, number>): 
               v-if="info && !info.builtin && info.hasEditor"
               class="editor-btn"
               :class="{ on: editorOpen }"
+              :disabled="editorBusy"
               @click="toggleEditorWindow"
             >
               {{ editorOpen ? i18n.t("editor.closeWindow") : i18n.t("editor.openWindow") }}

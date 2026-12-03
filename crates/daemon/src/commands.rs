@@ -120,12 +120,23 @@ fn exec(
         crate::host::emit(&**state.host(), EVENT_ENGINE, event);
     }
     let structural = events.iter().any(is_structural);
-    if structural {
-        // 结构性变更会重建播放器、连带重建插件实例。**先**把实例里的插件状态抢救进工程，
-        // 再交给音频线程重建：重建后的实例据此还原，于是改效果链 / 移动片段这类结构变更
-        // 不会再重置乐器的配置。抢救后要重新取一份工程快照（状态已写进去）。
+    let needs_state_capture = events.iter().any(|event| {
+        matches!(
+            event,
+            Event::EffectAdded { .. }
+                | Event::EffectRemoved { .. }
+                | Event::EffectMoved { .. }
+                | Event::MasterEffectsChanged { .. }
+                | Event::ProjectCleared { .. }
+        )
+    });
+    if needs_state_capture {
+        // 只有会打散效果链或清空工程的变更需要抢救二进制状态；其余结构变更（增删音符/
+        // 移动片段/切换乐器）要么复用活实例、要么直接丢掉旧乐器，不必跨线程卡住调 `save_state()`。
         capture_plugin_states(state);
         project = state.engine.lock().unwrap().project().clone();
+    }
+    if structural {
         // **先收界面，再重建**。重建会把「乐器被换掉 / 轨道被删」的实例销毁，而那些实例的
         // 原生界面还挂在它们身上：顺序反过来就是「先销毁实例、后关界面」，插件在关界面的
         // 回调里踩到已经释放的内存。Kontakt 8 这种自带内存池的插件会直接 `__fastfail`
@@ -466,92 +477,161 @@ fn on_ui_thread<R: std::marker::Send + 'static>(
     ai_daw_host_vst3::on_main_thread(task).map_err(|error| error.to_string())
 }
 
+/// 某个槽位当前在工程里应当承载的 plugin id（轨道/槽位不存在时返回 `None`）。
+fn slot_plugin_id(project: &Project, track: u64, slot: PluginSlot) -> Option<String> {
+    let t = project.track(TrackId(track))?;
+    match slot {
+        PluginSlot::Instrument => t.instrument.as_ref().map(|i| i.plugin_id.clone()),
+        PluginSlot::Effect(index) => t.effects.get(index).map(|fx| fx.plugin_id.clone()),
+    }
+}
+
+enum CloseWork {
+    Window((u64, PluginSlot)),
+    Handle(EditorSlot),
+}
+
 /// 关掉指定槽位的插件窗口（销毁必须在「开它的那条线程」上做）。
-///
-/// 只清**这几个槽位**的编辑器句柄：别处的实例会被重建**复用**，句柄仍然有效，不能一起清。
-///
-/// 清句柄**必须在开窗线程上做**：句柄可能正好是实例的最后一个引用，而释放会触发
-/// `clap_plugin.destroy()` / VST3 的界面拆卸——两者都是线程专属调用。
 fn close_plugin_windows_for(app: &crate::tauri_api::AppHandle, keys: Vec<(u64, PluginSlot)>) {
+    close_plugin_windows_with_scope(app, keys, false);
+}
+
+/// 关掉指定槽位的插件窗口，并按 `force_remove_handles` 清理句柄表。
+///
+/// - `force_remove_handles = false`（换乐器/删轨/删效果）：只清**已经不再匹配工程当前插件**的
+///   句柄，绝不误删刚刚登记的新插件句柄；窗口则按 `editor_modules` 记住的「开窗线程」去关。
+/// - `force_remove_handles = true`（打开/导入/新建工程）：整份工程被替换，全部句柄与窗口一起收。
+fn close_plugin_windows_with_scope(
+    app: &crate::tauri_api::AppHandle,
+    keys: Vec<(u64, PluginSlot)>,
+    force_remove_handles: bool,
+) {
     if keys.is_empty() {
         return;
     }
     let state = app.state::<Arc<AppState>>();
-    // 按「插件线程」分组：VST3 归它自己的模块线程，CLAP / AU 归主线程（`None`）。
-    let mut groups: HashMap<Option<std::path::PathBuf>, Vec<(u64, PluginSlot)>> = HashMap::new();
-    {
-        let handles = state.editor_handles.lock().unwrap();
-        for key in keys {
-            let module = handles.get(&key).and_then(|slot| slot.module.clone());
-            groups.entry(module).or_default().push(key);
+    let project = if force_remove_handles {
+        None
+    } else {
+        Some(state.engine.lock().unwrap().project().clone())
+    };
+
+    let mut groups: HashMap<Option<std::path::PathBuf>, Vec<CloseWork>> = HashMap::new();
+    for key in keys {
+        let window_module = state.editor_modules.lock().unwrap().remove(&key);
+        let removed_handle = {
+            let mut handles = state.editor_handles.lock().unwrap();
+            let should_remove = force_remove_handles
+                || handles.get(&key).is_some_and(|slot| {
+                    project
+                        .as_ref()
+                        .and_then(|p| slot_plugin_id(p, key.0, key.1))
+                        .as_deref()
+                        != Some(slot.plugin_id.as_str())
+                });
+            if should_remove {
+                handles.remove(&key)
+            } else {
+                None
+            }
+        };
+        let is_open = state.open_editors.lock().unwrap().remove(&key);
+        state.editor_plugins.lock().unwrap().remove(&key);
+        state.editor_windows.lock().unwrap().remove(&key);
+        let is_host_win = state.host_windows.lock().unwrap().contains(&key);
+
+        if let Some(module) = window_module {
+            groups.entry(module).or_default().push(CloseWork::Window(key));
+        } else if is_open || is_host_win {
+            let fallback = removed_handle.as_ref().and_then(|slot| slot.module.clone());
+            groups
+                .entry(fallback)
+                .or_default()
+                .push(CloseWork::Window(key));
+        }
+        if let Some(slot) = removed_handle {
+            groups
+                .entry(slot.module.clone())
+                .or_default()
+                .push(CloseWork::Handle(slot));
         }
     }
-    for (module, group) in groups {
+
+    for (module, items) in groups {
         let app_for_work = app.clone();
         match module {
             Some(module) => {
-                let module_for_log = module.clone();
-                match ai_daw_host_vst3::run_on(
-                    &module,
-                    ai_daw_host_vst3::EDITOR_TIMEOUT,
-                    move || close_plugin_window_batch(&app_for_work, &group),
-                ) {
-                    Ok(()) => {}
-                    // 插件线程卡住：窗口先留着（记下原因），下次结构性变更再收。
-                    Err(error) => crate::logging::info(format!(
-                        "收插件窗口失败（模块 {}）：{error}",
-                        module_for_log.display()
-                    )),
+                // 主线程上不能阻塞等插件线程关窗：DestroyWindow 会同步向主窗口发消息，
+                // 两边互相等待就是 Win32 死锁。改用非阻塞投递。
+                if ai_daw_host_vst3::dispatch::is_on_main_thread() {
+                    let _ = ai_daw_host_vst3::post_on(&module, move || {
+                        finish_close_work(&app_for_work, items);
+                    });
+                } else {
+                    let module_for_log = module.clone();
+                    if let Err(error) = ai_daw_host_vst3::run_on(
+                        &module,
+                        ai_daw_host_vst3::EDITOR_TIMEOUT,
+                        move || finish_close_work(&app_for_work, items),
+                    ) {
+                        crate::logging::info(format!(
+                            "收插件窗口失败（模块 {}）：{error}",
+                            module_for_log.display()
+                        ));
+                    }
                 }
             }
             None => {
-                let _ = on_ui_thread(move || close_plugin_window_batch(&app_for_work, &group));
+                let _ = on_ui_thread(move || finish_close_work(&app_for_work, items));
             }
         }
     }
 }
 
-/// 在某条线程上收掉一批插件窗口（调用方负责挑对线程）。
-fn close_plugin_window_batch(app: &crate::tauri_api::AppHandle, keys: &[(u64, PluginSlot)]) {
+/// 在目标线程上真正关掉窗口，并释放不再使用的实例句柄。
+fn finish_close_work(app: &crate::tauri_api::AppHandle, items: Vec<CloseWork>) {
     let state = app.state::<Arc<AppState>>();
-    with_editor_windows(|windows| {
-        for key in keys {
-            // 走 `close()` 而不是直接丢：它会先 hide + destroy 插件的界面。
-            if let Some(window) = windows.remove(key) {
-                window.close();
-            }
+    let mut window_keys = Vec::new();
+    for item in &items {
+        if let CloseWork::Window(key) = item {
+            window_keys.push(*key);
         }
-    });
-    // 嵌入模式的宿主窗口也一并收掉，别留下一扇空窗。
-    for key in keys {
-        if state.host_windows.lock().unwrap().remove(key) {
-            if let Some(window) = app.get_webview_window(&host_window_label(key.0, key.1)) {
-                let _ = window.close();
+    }
+    if !window_keys.is_empty() {
+        with_editor_windows(|windows| {
+            for key in &window_keys {
+                if let Some(window) = windows.remove(key) {
+                    window.close();
+                }
+            }
+        });
+        for key in &window_keys {
+            if state.host_windows.lock().unwrap().remove(key) {
+                if let Some(window) = app.get_webview_window(&host_window_label(key.0, key.1)) {
+                    let _ = window.close();
+                }
             }
         }
     }
-    {
-        let mut handles = state.editor_handles.lock().unwrap();
-        for key in keys {
-            handles.remove(key);
-        }
-    }
-    {
-        let mut open = state.open_editors.lock().unwrap();
-        let mut meta = state.editor_plugins.lock().unwrap();
-        let mut windows = state.editor_windows.lock().unwrap();
-        for key in keys {
-            open.remove(key);
-            meta.remove(key);
-            windows.remove(key);
+    // `items` 里的 `EditorSlot` 在这里（所属线程上）被 drop。
+    for item in items {
+        if let CloseWork::Handle(slot) = item {
+            drop(slot);
         }
     }
 }
 
 /// 关掉**全部**插件窗口（整个工程被替换时用，例如打开另一个工程）。
 fn close_all_plugin_windows(app: &crate::tauri_api::AppHandle, state: &AppState) {
-    let keys: Vec<(u64, PluginSlot)> = state.open_editors.lock().unwrap().iter().copied().collect();
-    close_plugin_windows_for(app, keys);
+    let mut keys: Vec<(u64, PluginSlot)> = state.open_editors.lock().unwrap().iter().copied().collect();
+    keys.extend(state.editor_modules.lock().unwrap().keys().copied());
+    keys.extend(state.editor_handles.lock().unwrap().keys().copied());
+    keys.sort_by_key(|(t, s)| match s {
+        PluginSlot::Instrument => (*t, 0usize, 0usize),
+        PluginSlot::Effect(i) => (*t, 1usize, *i),
+    });
+    keys.dedup();
+    close_plugin_windows_with_scope(app, keys, true);
 }
 
 /// 关掉**实例已经不在**的插件窗口，其余保持不动。
@@ -563,32 +643,24 @@ fn close_all_plugin_windows(app: &crate::tauri_api::AppHandle, state: &AppState)
 fn close_stale_plugin_windows(app: &crate::tauri_api::AppHandle, state: &AppState) {
     let project = { state.engine.lock().unwrap().project().clone() };
 
-    /// 某个槽位当前应当承载的 plugin id（轨道/槽位不存在时返回 None）。
-    fn slot_plugin_id(project: &Project, track: u64, slot: PluginSlot) -> Option<String> {
-        let t = project.track(TrackId(track))?;
-        match slot {
-            PluginSlot::Instrument => t.instrument.as_ref().map(|i| i.plugin_id.clone()),
-            PluginSlot::Effect(index) => t.effects.get(index).map(|fx| fx.plugin_id.clone()),
-        }
-    }
-
     let mut stale: Vec<(u64, PluginSlot)> = {
         let opened = state.editor_plugins.lock().unwrap().clone();
         opened
             .into_iter()
             .filter(|((track, slot), opened_for)| {
-                slot_plugin_id(&project, *track, *slot)
-                    .map(|current| current != *opened_for)
-                    .unwrap_or(true) // 轨道或槽位已经不在了
+                slot_plugin_id(&project, *track, *slot).as_deref() != Some(opened_for.as_str())
             })
             .map(|(key, _)| key)
             .collect()
     };
-    // 已删除槽位遗留的编辑器句柄也一并收掉，免得实例（连同它的界面）迟迟不释放。
+    // 槽位已经换了插件（或被删）时，遗留的旧 `editor_handles` 必须立刻清掉——否则前端紧接着
+    // 点「打开界面」时新实例还没加载完，就会拿到旧句柄打开上一个插件的窗口！
     {
         let handles = state.editor_handles.lock().unwrap();
-        for key in handles.keys() {
-            if slot_plugin_id(&project, key.0, key.1).is_none() && !stale.contains(key) {
+        for (key, slot) in handles.iter() {
+            let matches = slot_plugin_id(&project, key.0, key.1).as_deref()
+                == Some(slot.plugin_id.as_str());
+            if !matches && !stale.contains(key) {
                 stale.push(*key);
             }
         }
@@ -607,7 +679,7 @@ pub fn add_track(app: crate::tauri_api::AppHandle, state: State<'_, Arc<AppState
 }
 
 /// 删除一条轨道（含其片段与音符）。
-#[cfg_attr(feature = "desktop", tauri::command)]
+#[cfg_attr(feature = "desktop", tauri::command(async))]
 pub fn remove_track(app: crate::tauri_api::AppHandle, state: State<'_, Arc<AppState>>, track: u64) -> Project {
     run(&app, &state, Command::RemoveTrack(TrackId(track)))
 }
@@ -631,7 +703,7 @@ pub fn rename_track(
 }
 
 /// 为轨道设置乐器插件。
-#[cfg_attr(feature = "desktop", tauri::command)]
+#[cfg_attr(feature = "desktop", tauri::command(async))]
 pub fn set_track_instrument(
     app: crate::tauri_api::AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -1306,7 +1378,7 @@ pub fn clip_bounds(state: State<'_, Arc<AppState>>,
 ///
 /// `track_names` 由界面按**当前语言**给出（按模板顺序）；不传就用引擎的兜底名。
 /// 名字写进工程后就是用户数据了，之后切换界面语言不会再动它。
-#[cfg_attr(feature = "desktop", tauri::command)]
+#[cfg_attr(feature = "desktop", tauri::command(async))]
 pub fn new_project(
     app: crate::tauri_api::AppHandle,
     track_names: Option<Vec<String>>,
@@ -1323,8 +1395,9 @@ pub(crate) fn new_project_as(
     tempo: Option<f64>,
 ) -> Project {
     let state = app.state::<Arc<AppState>>();
-    // 新建会清空当前工程：先把它收进历史，用户随时能回去。
+    // 新建会清空当前工程：先把它收进历史，并收掉旧工程的所有插件界面。
     remember_current(app, &state);
+    close_all_plugin_windows(app, &state);
     let mut commands = vec![Command::NewProject {
         name: "untitled".into(),
         track_names,
@@ -2483,13 +2556,21 @@ fn history_state(engine: &Engine) -> HistoryState {
     }
 }
 
+fn undo_project_only(state: &AppState) -> (HistoryState, Project) {
+    let mut engine = state.engine.lock().unwrap();
+    engine.undo();
+    (history_state(&engine), engine.project().clone())
+}
+
+fn redo_project_only(state: &AppState) -> (HistoryState, Project) {
+    let mut engine = state.engine.lock().unwrap();
+    engine.redo();
+    (history_state(&engine), engine.project().clone())
+}
+
 /// 撤销最后一次命令（界面命令与 MCP 共用）。
 pub(crate) fn undo_now(state: &AppState) -> HistoryState {
-    let (out, project) = {
-        let mut engine = state.engine.lock().unwrap();
-        engine.undo();
-        (history_state(&engine), engine.project().clone())
-    };
+    let (out, project) = undo_project_only(state);
     // 撤销是"重放历史"实现的，结果可能任意偏离当前事件表，因此整表重建。
     state.audio.load(&project);
     out
@@ -2507,11 +2588,7 @@ pub fn redo_impl(state: &AppState) -> HistoryState {
 
 /// 重做上一次被撤销的命令（界面命令与 MCP 共用）。
 pub(crate) fn redo_now(state: &AppState) -> HistoryState {
-    let (out, project) = {
-        let mut engine = state.engine.lock().unwrap();
-        engine.redo();
-        (history_state(&engine), engine.project().clone())
-    };
+    let (out, project) = redo_project_only(state);
     state.audio.load(&project);
     out
 }
@@ -2529,7 +2606,7 @@ pub fn ops_list(state: State<'_, Arc<AppState>>) -> Vec<OpRecord> {
 }
 
 /// 回撤到某条操作之前：该操作及其之后的改动都会被撤销（可再重做回来）。
-#[cfg_attr(feature = "desktop", tauri::command)]
+#[cfg_attr(feature = "desktop", tauri::command(async))]
 pub fn ops_revert_to(
     app: crate::tauri_api::AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -2542,14 +2619,14 @@ pub fn ops_revert_to(
         }
         (history_state(&engine), engine.project().clone())
     };
-    state.audio.load(&project);
-    // 回撤可能改回别的乐器：实例对不上的插件窗口要关掉。
+    // 先收失效界面，再让音频线程重建并销毁旧实例。
     close_stale_plugin_windows(&app, &state);
+    state.audio.load(&project);
     Ok(out)
 }
 
 /// 重做到某条被撤销的操作（包含该操作本身）。
-#[cfg_attr(feature = "desktop", tauri::command)]
+#[cfg_attr(feature = "desktop", tauri::command(async))]
 pub fn ops_reapply_to(
     app: crate::tauri_api::AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -2562,25 +2639,27 @@ pub fn ops_reapply_to(
         }
         (history_state(&engine), engine.project().clone())
     };
-    state.audio.load(&project);
     close_stale_plugin_windows(&app, &state);
+    state.audio.load(&project);
     Ok(out)
 }
 
 /// 撤销最后一次命令。
-#[cfg_attr(feature = "desktop", tauri::command)]
+#[cfg_attr(feature = "desktop", tauri::command(async))]
 pub fn undo(app: crate::tauri_api::AppHandle, state: State<'_, Arc<AppState>>) -> HistoryState {
-    let out = undo_now(&state);
-    // 撤销可能改回别的乐器：实例对不上的窗口要关掉（对得上的仍然保留）。
+    let (out, project) = undo_project_only(&state);
+    // 撤销可能改回别的乐器：必须先关掉失效界面，再销毁旧实例。
     close_stale_plugin_windows(&app, &state);
+    state.audio.load(&project);
     out
 }
 
 /// 重做上一次被撤销的命令。
-#[cfg_attr(feature = "desktop", tauri::command)]
+#[cfg_attr(feature = "desktop", tauri::command(async))]
 pub fn redo(app: crate::tauri_api::AppHandle, state: State<'_, Arc<AppState>>) -> HistoryState {
-    let out = redo_now(&state);
+    let (out, project) = redo_project_only(&state);
     close_stale_plugin_windows(&app, &state);
+    state.audio.load(&project);
     out
 }
 
@@ -2898,9 +2977,9 @@ pub(crate) fn import_project_impl(
         let mut engine = state.engine.lock().unwrap();
         *engine = Engine::restore(imported.clone(), saved);
     }
-    state.audio.load(&imported);
-    // 整个工程被替换：已开的插件窗口一律作废（否则窗口里还挂着旧轨道的插件实例）。
+    // 整个工程被替换：先收掉全部插件界面，再丢弃旧实例重建。
     close_all_plugin_windows(app, &state);
+    state.audio.load_fresh(&imported);
     state.set_session_path(None);
     Ok(imported)
 }
@@ -2974,7 +3053,7 @@ pub fn write_session(app: &crate::tauri_api::AppHandle) -> Result<(), String> {
 /// 把当前工程写入会话缓存（退出前 / 编辑过程中定期调用，供下次启动还原）。
 ///
 /// 缓存同时记录工作副本与保存基线，因此带着未保存改动退出后，下次打开依旧显示「未保存」。
-#[cfg_attr(feature = "desktop", tauri::command)]
+#[cfg_attr(feature = "desktop", tauri::command(async))]
 pub fn cache_session(
     app: crate::tauri_api::AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -3003,7 +3082,7 @@ pub fn delete_project_history(app: crate::tauri_api::AppHandle, id: String) -> R
 ///
 /// 恢复前先把**当前**工程收进历史，所以来回切换不会丢东西；被恢复的那份则从列表里取出
 /// （它已经是当前工程了，再留在列表里只会制造重复项）。
-#[cfg_attr(feature = "desktop", tauri::command)]
+#[cfg_attr(feature = "desktop", tauri::command(async))]
 pub fn restore_project_history(app: crate::tauri_api::AppHandle, id: String) -> Result<Project, String> {
     restore_project_history_impl(&app, &id)
 }
@@ -3026,9 +3105,9 @@ pub(crate) fn restore_project_history_impl(
         // 保存基线一并还原：当时有未保存改动，恢复后也照旧显示「未保存」。
         *engine = Engine::restore(restored.clone(), saved);
     }
-    state.audio.load(&restored);
-    // 整个工程被替换：已开的插件窗口一律作废。
+    // 整个工程被替换：先收掉全部插件界面，再丢弃旧实例重建。
     close_all_plugin_windows(app, &state);
+    state.audio.load_fresh(&restored);
     state.set_session_path(entry.path);
     // 沿用这份快照的工程身份：未保存工程恢复后继续和它的其他版本归到一张卡片。
     if entry.project_key.is_empty() {
@@ -3099,9 +3178,9 @@ pub(crate) fn open_project_impl(app: &crate::tauri_api::AppHandle, path: &str) -
         engine.set_revision(revision);
         engine.project().clone()
     };
-    state.audio.load(&snapshot);
-    // 整个工程被替换：已开的插件窗口一律作废（哪怕轨道 id 碰巧撞上，内容也换了）。
+    // 整个工程被替换：先收掉全部插件界面，再丢弃旧实例重建。
     close_all_plugin_windows(app, &state);
+    state.audio.load_fresh(&snapshot);
     // 打开的工程即为「已保存」状态，并记下它的文件路径。
     state.set_session_path(Some(path.to_string()));
     state.renew_project_key();
@@ -4026,6 +4105,44 @@ pub(crate) fn refresh_soundfont_registry(state: &AppState) {
     state.audio.set_catalog(state.catalog_snapshot());
 }
 
+/// 确保已扫描外部插件的参数表与描述符已缓存（并发时等待正在进行的加载，避免重复实例化）。
+fn ensure_loaded_plugin_info(
+    catalog: &[CatalogPlugin],
+    plugin_id: &str,
+) -> Result<Arc<crate::plugins::LoadedPlugin>, String> {
+    if let Some(info) = crate::plugins::loaded_info(plugin_id) {
+        return Ok(info);
+    }
+    let entry = catalog
+        .iter()
+        .find(|e| e.id == plugin_id)
+        .ok_or_else(|| format!("未知插件：{plugin_id}"))?;
+    if let Some(blocked) = crate::quarantine::get(&entry.path) {
+        return Err(format!(
+            "插件「{}」上次加载未响应，已隔离；重新扫描插件即可重试（{}）",
+            entry.name, blocked.reason
+        ));
+    }
+    // 音频线程可能正在同一条模块线程上加载该插件（Kontakt 8 要 5–8 秒）：等它完成即可命中缓存。
+    crate::plugins::wait_if_loading(plugin_id, ai_daw_host_vst3::LOAD_TIMEOUT);
+    if let Some(info) = crate::plugins::loaded_info(plugin_id) {
+        return Ok(info);
+    }
+    let _guard = crate::plugins::begin_loading(plugin_id);
+    if let Some(info) = crate::plugins::loaded_info(plugin_id) {
+        return Ok(info);
+    }
+    // 走「插件自己的线程」实例化并就地释放：VST3 的 JUCE 静态状态会记住第一次碰到它的线程，
+    // 在 tokio 工作线程上直接建实例会让之后的加载 / 开界面去等一条早就不跑消息的线程。
+    let id_for_cache = plugin_id.to_string();
+    ai_daw_host_vst3::inspect_catalog_plugin(entry, move |plugin| {
+        crate::plugins::remember_loaded_plugin(&id_for_cache, plugin);
+    })
+    .map_err(|e| e.to_string())?;
+    crate::plugins::loaded_info(plugin_id)
+        .ok_or_else(|| format!("插件「{}」未返回元数据", entry.name))
+}
+
 /// 取某个插件的参数表（内置插件从注册表拿，外部插件按目录加载）。
 ///
 /// **会加载插件**（外部插件要 dlopen），只能在阻塞线程上调用。抽成普通函数是为了让
@@ -4037,25 +4154,9 @@ pub(crate) fn plugin_params_with(
     if let Some(plugin) = crate::plugins::builtin_instance(plugin_id) {
         return Ok(plugin.params());
     }
-    let entry = catalog
-        .iter()
-        .find(|e| e.id == plugin_id)
-        .ok_or_else(|| format!("未知插件：{plugin_id}"))?;
-    // 实例已经在这台机器上加载过：直接用它登记下来的参数表，**别再建第二个实例**。
-    // ACE Bridge 这类插件同时只允许一个实例，第二次实例化会弹框甚至卡在构造里。
-    if let Some(info) = crate::plugins::loaded_info(plugin_id) {
-        return Ok(info.params.clone());
-    }
-    if let Some(blocked) = crate::quarantine::get(&entry.path) {
-        return Err(format!(
-            "插件「{}」上次加载未响应，已隔离；重新扫描插件即可重试（{}）",
-            entry.name, blocked.reason
-        ));
-    }
-    // 走「插件自己的线程」实例化并就地释放：VST3 的 JUCE 静态状态会记住第一次碰到它的线程，
-    // 在 tokio 工作线程上直接建实例会让之后的加载 / 开界面去等一条早就不跑消息的线程。
-    ai_daw_host_vst3::inspect_catalog_plugin(entry, |plugin| plugin.params())
-        .map_err(|e| e.to_string())
+    Ok(ensure_loaded_plugin_info(catalog, plugin_id)?
+        .params
+        .clone())
 }
 
 /// 取某个插件的描述符（能力位在这里；内置从注册表，外部按目录加载）。
@@ -4066,21 +4167,9 @@ pub(crate) fn plugin_descriptor_with(
     if let Some(plugin) = crate::plugins::builtin_instance(plugin_id) {
         return Ok(plugin.descriptor());
     }
-    let entry = catalog
-        .iter()
-        .find(|e| e.id == plugin_id)
-        .ok_or_else(|| format!("未知插件：{plugin_id}"))?;
-    if let Some(info) = crate::plugins::loaded_info(plugin_id) {
-        return Ok(info.descriptor.clone());
-    }
-    if let Some(blocked) = crate::quarantine::get(&entry.path) {
-        return Err(format!(
-            "插件「{}」上次加载未响应，已隔离；重新扫描插件即可重试（{}）",
-            entry.name, blocked.reason
-        ));
-    }
-    ai_daw_host_vst3::inspect_catalog_plugin(entry, |plugin| plugin.descriptor())
-        .map_err(|e| e.to_string())
+    Ok(ensure_loaded_plugin_info(catalog, plugin_id)?
+        .descriptor
+        .clone())
 }
 
 /// 取某个插件自报的出厂预设清单（内置或外部）。
@@ -4284,7 +4373,7 @@ pub async fn plugin_params(
 }
 
 /// 在轨道效果链末尾追加一个效果器。
-#[cfg_attr(feature = "desktop", tauri::command)]
+#[cfg_attr(feature = "desktop", tauri::command(async))]
 pub fn add_effect(
     app: crate::tauri_api::AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -4302,7 +4391,7 @@ pub fn add_effect(
 }
 
 /// 从轨道效果链移除一个效果器（按链内序号）。
-#[cfg_attr(feature = "desktop", tauri::command)]
+#[cfg_attr(feature = "desktop", tauri::command(async))]
 pub fn remove_effect(
     app: crate::tauri_api::AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -4320,7 +4409,7 @@ pub fn remove_effect(
 }
 
 /// 调整效果器在链中的位置。
-#[cfg_attr(feature = "desktop", tauri::command)]
+#[cfg_attr(feature = "desktop", tauri::command(async))]
 pub fn move_effect(
     app: crate::tauri_api::AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -4437,7 +4526,7 @@ pub fn set_effect_sidechain(
 }
 
 /// 在主总线插入链末尾追加一个效果器。
-#[cfg_attr(feature = "desktop", tauri::command)]
+#[cfg_attr(feature = "desktop", tauri::command(async))]
 pub fn add_master_effect(
     app: crate::tauri_api::AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -4447,7 +4536,7 @@ pub fn add_master_effect(
 }
 
 /// 从主总线插入链移除一个效果器（按链内序号）。
-#[cfg_attr(feature = "desktop", tauri::command)]
+#[cfg_attr(feature = "desktop", tauri::command(async))]
 pub fn remove_master_effect(
     app: crate::tauri_api::AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -4457,7 +4546,7 @@ pub fn remove_master_effect(
 }
 
 /// 调整主总线效果器在链中的位置。
-#[cfg_attr(feature = "desktop", tauri::command)]
+#[cfg_attr(feature = "desktop", tauri::command(async))]
 pub fn move_master_effect(
     app: crate::tauri_api::AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -4734,6 +4823,64 @@ fn resolve_effect_index(state: &AppState, track: u64, plugin_id: &str) -> Result
 ///
 /// 窗口只能在**创建插件实例的那条线程**上开：VST3 归它自己的模块线程（实例就在那里加载的），
 /// CLAP / AU 归主线程（macOS 的 `NSWindow` 只能在那里建）。见 [`ai_daw_host_vst3::plugin_thread`]。
+/// 打开原生界面前等待新插件在音频线程上就绪的最长时间。
+const EDITOR_WAIT_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// 等到 `(track, slot)` 上**真正匹配 `plugin_id`** 的编辑器句柄就绪。
+///
+/// 换插件后异步加载需要几秒（Kontakt 8 要 5–8 秒）：绝不能拿到上一个插件遗留的句柄
+/// 或者还没加载完就盲目报错，否则会打开上一个插件的窗口并把窗口元数据张冠李戴。
+fn wait_for_matching_editor_slot(
+    state: &AppState,
+    track: u64,
+    slot: PluginSlot,
+    plugin_id: &str,
+) -> Result<EditorSlot, String> {
+    let catalog_entry = state
+        .catalog_snapshot()
+        .into_iter()
+        .find(|entry| entry.id == plugin_id);
+    if catalog_entry.is_none() && crate::plugins::builtin_instance(plugin_id).is_some() {
+        return Err("这个槽位没有可打开的插件界面".to_string());
+    }
+    let deadline = std::time::Instant::now() + EDITOR_WAIT_READY_TIMEOUT;
+    loop {
+        if let Some(editor) = state.editor_slot(track, slot) {
+            if editor.plugin_id == plugin_id {
+                return Ok(editor);
+            }
+        }
+        let still_assigned = {
+            let engine = state.engine.lock().unwrap();
+            slot_plugin_id(engine.project(), track, slot).as_deref() == Some(plugin_id)
+        };
+        if !still_assigned {
+            return Err("槽位上的插件已切换，取消打开旧界面".to_string());
+        }
+        if let Some(err) = crate::plugins::load_error(track, slot, plugin_id) {
+            return Err(format!("插件加载失败：{err}"));
+        }
+        if let Some(entry) = &catalog_entry {
+            if let Some(blocked) = crate::quarantine::get(&entry.path) {
+                return Err(format!(
+                    "插件「{}」上次加载未响应，已隔离：{}",
+                    entry.name, blocked.reason
+                ));
+            }
+            if ai_daw_host_vst3::is_wedged(&entry.path) {
+                return Err(format!(
+                    "插件「{}」当前未响应，请稍后重试或重新扫描插件",
+                    entry.name
+                ));
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("插件仍在加载或没有可打开的原生界面".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 fn open_slot_editor(
     app: crate::tauri_api::AppHandle,
     state: &AppState,
@@ -4742,6 +4889,9 @@ fn open_slot_editor(
     plugin_id: String,
     title: String,
 ) -> Result<(), String> {
+    if plugin_id.is_empty() {
+        return Err("这个槽位没有可打开的插件界面".to_string());
+    }
     let key = (track, slot);
     if state.open_editors.lock().unwrap().contains(&key) {
         // 槽位上开着的界面必须是**当前这个**插件的：换过乐器 / 效果器之后（例如 RdPiano
@@ -4765,11 +4915,10 @@ fn open_slot_editor(
             state.open_editors.lock().unwrap().remove(&key);
             state.editor_plugins.lock().unwrap().remove(&key);
             state.editor_windows.lock().unwrap().remove(&key);
+            state.editor_modules.lock().unwrap().remove(&key);
         }
     }
-    let editor = state
-        .editor_slot(track, slot)
-        .ok_or_else(|| "这个槽位没有可打开的插件界面".to_string())?;
+    let editor = wait_for_matching_editor_slot(state, track, slot, &plugin_id)?;
     let title = format!("{} - {}", track_name(state, track), title);
     let module = editor.module.clone();
     let handle = editor.handle;
@@ -4777,6 +4926,7 @@ fn open_slot_editor(
     let anchor = main_window_handle(&app);
 
     let app_for_work = app.clone();
+    let module_for_record = module.clone();
     let work = move || -> Result<(), String> {
         // 问插件：它的界面需要宿主提供一扇窗吗？
         // KR-106 的 CLAP 就是这种——它的 GUI 只支持「嵌入」，得我们给它一个原生视图。
@@ -4827,6 +4977,11 @@ fn open_slot_editor(
                 let state = app_for_work.state::<Arc<AppState>>();
                 state.open_editors.lock().unwrap().insert(key);
                 state.editor_plugins.lock().unwrap().insert(key, plugin_id);
+                state
+                    .editor_modules
+                    .lock()
+                    .unwrap()
+                    .insert(key, module_for_record);
                 // 记下这扇窗的原生句柄：「已经开着」时靠它把窗口抬到最前。
                 {
                     let mut windows = state.editor_windows.lock().unwrap();
@@ -4921,11 +5076,18 @@ pub fn open_effect_plugin_window(
 ///
 /// 与 [`close_plugin_windows_for`] 的区别：那个用于「实例已经不在」的收尾，会连句柄一并清掉。
 fn close_slot_window(app: &crate::tauri_api::AppHandle, key: (u64, PluginSlot)) -> Result<(), String> {
-    // 窗口归哪条线程管：VST3 按模块查（实例登记时记下的），CLAP / AU 是主线程。
-    let module = {
-        let state = app.state::<Arc<AppState>>();
-        state.editor_slot(key.0, key.1).and_then(|slot| slot.module)
-    };
+    // 窗口**实际开在哪条线程**以 `editor_modules` 为准：换插件后 `editor_handles` 会被
+    // 新实例覆写，若再去查 `editor_handles` 就会跑去新线程关旧窗，结果既关不掉又把状态锁死。
+    let state = app.state::<Arc<AppState>>();
+    let module = state
+        .editor_modules
+        .lock()
+        .unwrap()
+        .remove(&key)
+        .unwrap_or_else(|| state.editor_slot(key.0, key.1).and_then(|slot| slot.module));
+    state.open_editors.lock().unwrap().remove(&key);
+    state.editor_plugins.lock().unwrap().remove(&key);
+    state.editor_windows.lock().unwrap().remove(&key);
     let app_for_work = app.clone();
     let work = move || {
         let window = with_editor_windows(|windows| windows.remove(&key));
@@ -4933,9 +5095,6 @@ fn close_slot_window(app: &crate::tauri_api::AppHandle, key: (u64, PluginSlot)) 
             window.close();
         }
         let state = app_for_work.state::<Arc<AppState>>();
-        state.open_editors.lock().unwrap().remove(&key);
-        state.editor_plugins.lock().unwrap().remove(&key);
-        state.editor_windows.lock().unwrap().remove(&key);
         // 嵌入模式的界面住在我们建的宿主窗口里，一并收掉（Tauri 窗口，任何线程请求都会转给主线程）。
         if state.host_windows.lock().unwrap().remove(&key) {
             if let Some(window) = app_for_work.get_webview_window(&host_window_label(key.0, key.1))
@@ -4952,8 +5111,13 @@ fn close_slot_window(app: &crate::tauri_api::AppHandle, key: (u64, PluginSlot)) 
                 key.1,
                 module.display()
             ));
-            ai_daw_host_vst3::run_on(&module, ai_daw_host_vst3::EDITOR_TIMEOUT, work)
-                .map_err(|error| error.to_string())
+            if ai_daw_host_vst3::dispatch::is_on_main_thread() {
+                let _ = ai_daw_host_vst3::post_on(&module, work);
+                Ok(())
+            } else {
+                ai_daw_host_vst3::run_on(&module, ai_daw_host_vst3::EDITOR_TIMEOUT, work)
+                    .map_err(|error| error.to_string())
+            }
         }
         None => {
             crate::logging::info(format!("关闭界面：轨 {} 槽 {:?}（主线程）", key.0, key.1));
@@ -5310,9 +5474,9 @@ pub fn delete_sound_memory(
 }
 
 /// 把一条音色记忆应用到轨道（一次事务：乐器 + 效果链 + 增益/声像）。
-#[cfg_attr(feature = "desktop", tauri::command)]
+#[cfg_attr(feature = "desktop", tauri::command(async))]
 pub fn apply_sound_memory(
-    _app: crate::tauri_api::AppHandle,
+    app: crate::tauri_api::AppHandle,
     state: State<'_, Arc<AppState>>,
     id: String,
     track: u64,
@@ -5328,7 +5492,23 @@ pub fn apply_sound_memory(
     for event in &events {
         crate::host::emit(&**state.host(), EVENT_ENGINE, event);
     }
-    state.audio.sync_events(&project, &events);
+    // 目标轨道会被强制丢弃旧实例以加载音色记忆里的二进制状态：先收掉该轨所有界面，再重建。
+    let mut track_keys: Vec<(u64, PluginSlot)> = state
+        .open_editors
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|(t, _)| *t == track)
+        .collect();
+    for key in state.editor_handles.lock().unwrap().keys() {
+        if key.0 == track && !track_keys.contains(key) {
+            track_keys.push(*key);
+        }
+    }
+    close_plugin_windows_with_scope(&app, track_keys, true);
+    close_stale_plugin_windows(&app, &state);
+    state.audio.load_dropping_track(&project, TrackId(track));
     Ok(project)
 }
 

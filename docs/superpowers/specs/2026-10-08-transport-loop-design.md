@@ -1,7 +1,8 @@
 # 循环播放按钮 — 设计文档
 
 - 日期：2026-10-08
-- 状态：**已完成（2026-10-10 校准）**（`SetLoop` / `SharedTransport.looping` / 底栏按钮 / i18n 均已落地；真机「无缝」仍待人工验证）
+- 状态：**已完成（2026-10-10 校准；2026-11-30 重做回卷路径）**（`SetLoop` / `SharedTransport.looping` /
+  底栏按钮 / i18n 均已落地；回卷改成块内采样级切换 + 跨过循环点的音补发，见 §3.3）
 - 主题：底栏新增「循环」按钮；开启后播到工程结尾**无缝**回到起点继续播放
 
 ## 1. 背景
@@ -45,20 +46,22 @@ SetLoop(bool),
 
 ### 3.3 实时宿主策略（`realtime.rs`）
 
-音频回调里把现有的结尾策略改成二选一：
+回卷在**同一块音频里**完成（`RenderCore::render`）：块长取「设备块 / 剩下的帧 / 到边界还有几帧」
+的最小值，走到边界就执行结尾策略并**继续填这一块**。
 
-```rust
-if player.end_frame() > 0 && player.position_frames() >= player.end_frame() {
-    if player.is_looping() {
-        player.apply_command(TransportCommand::Seek { frame: 0 });   // 无缝回到起点，保持播放
-    } else {
-        player.apply_command(TransportCommand::Pause);               // 现状
-    }
-}
-```
-
-- `Seek` **不改变** `playing`，所以回到起点后会继续播；包裹发生在**块边界**，因此两遍之间没有静音间隙。
-- `Seek` 会重置各插件（清空悬挂声部），循环点处不会留下卡住的音；代价是跨越循环点的长音会被截断并重新起音。这是可预期的取舍（好过挂音）。
+- 开循环 → `Seek { frame: loop_start }`（保持播放，接着填）；不循环 → `Pause`（位置精确停在边界，其余帧静音）。
+- 因此接缝是**采样级精确**的：既不会把边界之后的内容多放出来（接缝处多一跳 / 漏音），
+  也不会留下块长的空档（停顿）。2026-11-30 之前是「先渲完整块 → 再判断边界 → Seek」，
+  边界之后最多一整块的内容会被放出来再硬切。
+- `Seek` 会重置各插件（清空悬挂声部），并**补发跨过新播放头的音**（`Player::fill_chase`）：
+  起点在新的播放头之前、还没收尾的音在新位置的第 0 帧重新起音。没有这一步，它们的
+  `NoteOn` 已经算「过去」（事件游标只认 `frame >= 位置` 的事件），循环之后那个音**每一圈**
+  都不会响——听感就是「循环播放时开头的第一个音听不到」。
+- 跨度的配对在构造播放器时一次算完（`note_spans`），补发只读表、往预分配 `chase` 里写，
+  音频线程不分配。
+- 前端拍 → 帧用 `floor`（`src/stores/transport.ts::beatsToFrames`），与引擎的
+  `ScheduledEvents::to_frame`（`as u64`）一致；两边取整方向不同会差 1 帧，于是区间起点比
+  区间内第一个音符晚一个采样，同样会把它吞掉。
 
 ### 3.4 循环状态跨重建保留（`SharedTransport` / `audio.rs`）
 
@@ -95,16 +98,22 @@ if player.end_frame() > 0 && player.position_frames() >= player.end_frame() {
 3. 关闭后行为与现在一致（到结尾暂停 / 归零）。
 4. 循环开关在编辑工程（重建宿主）后仍保持。
 5. 浏览器预览（离线试听）里同样能循环。
+6. 区间起点**之前**起音、还没收尾的音在每一圈都要重新发声（回归：
+   `realtime::tests::loop_wraps_inside_one_callback_without_dropping_the_first_note`、
+   `player::tests::seek_retriggers_notes_that_straddle_the_new_position`）。
 
 ## 7. 验证方式
 
-- Rust：`cargo test -p ai-daw-engine`
-  - `Player`：`SetLoop(true)` 后 `is_looping()`；`Seek` 不改变 `playing`；`Player` 仍不自动停止（离线渲染回归不变）。
+- Rust：`cargo test -p ai-daw-engine --features realtime`
+  - `Player`：`SetLoop(true)` 后 `is_looping()`；`Seek` 不改变 `playing`；`Player` 仍不自动停止（离线渲染回归不变）；
+    跨过新播放头的音补发、已收尾的音不补发。
+  - `RenderCore`：块内回卷（位置精确、边界之后静音、回卷点上的音重新起音）。
 - 前端：`npm run build`（`vue-tsc`）通过；浏览器预览里点循环、听见（看得见播放头）回绕。
 - 手动（桌面端）：有内容时开循环播放，确认无缝；编辑工程后开关仍在。
 
 ## 8. 风险
 
-- **循环点的咔哒声**：真实音频在拼接点若波形不连续会有瞬态，这是素材/包络问题，不是本特性引入的；`Seek` 重置插件已尽量避免挂音。
-- **边界对齐**：包卷发生在块边界（≤ `MAX_BLOCK` 帧 ≈ 43 ms），保证无静音；不做采样级精确拼接（非目标）。
+- **循环点的咔哒声**：合成/音频在拼接点若波形不连续会有瞬态，这是素材/包络问题；回卷本身已经采样级，
+  不再额外制造台阶。真要抹掉可以后续给接缝加等功率短交叉淡化（需要预渲染循环起点的一小段）。
+- **边界对齐**：回卷在块内按帧精确切分（不再是块边界，也不再越界渲染）。
 - **与动态 BPM 的关系**：`end_frame` 由分段计时算出（见动态 BPM/节拍 spec），循环点因此自动跟随拍号/速度分段，无需额外处理。

@@ -72,26 +72,34 @@ fn module_label(module: &Path) -> String {
         .unwrap_or_else(|| module.display().to_string())
 }
 
-pub use imp::{is_wedged, post_service, release_on, run_on};
+pub use imp::{is_wedged, post_on, post_service, release_on, run_on};
 
 #[cfg(target_os = "windows")]
 mod imp {
     use super::*;
 
+    use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Sender};
     use std::sync::Arc;
     use std::thread;
     use std::time::Instant;
 
-    use winapi::um::processthreadsapi::GetCurrentThreadId;
-    use winapi::um::winuser::{
-        DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW, TranslateMessage, MSG,
-        PM_NOREMOVE, WM_APP,
-    };
+    use winapi::um::handleapi::CloseHandle;
+    use winapi::um::ole2::OleInitialize;
 
-    /// 唤醒消息：投递任务后用它把阻塞在 `GetMessageW` 上的线程叫醒。
-    const WM_WAKE: u32 = WM_APP + 1;
+    extern "system" {
+        // winapi 0.3 的 ole2 模块只导出了 OleInitialize，漏了配对的 OleUninitialize（同在 ole32.dll）。
+        fn OleUninitialize();
+    }
+    use winapi::um::processthreadsapi::GetCurrentThreadId;
+    use winapi::um::synchapi::{CreateEventW, SetEvent};
+    use winapi::um::winbase::INFINITE;
+    use winapi::um::winnt::HANDLE;
+    use winapi::um::winuser::{
+        DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG,
+        PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, WM_QUIT,
+    };
 
     type Task = Box<dyn FnOnce() + Send + 'static>;
 
@@ -101,7 +109,10 @@ mod imp {
         label: String,
         /// 投递任务的队列。
         queue: Sender<Task>,
-        /// 线程 id（`GetCurrentThreadId`），用于「已经在这条线程上」的判定与唤醒。
+        /// 手动/自动复位内核事件句柄：投递任务后用它唤醒阻塞在
+        /// `MsgWaitForMultipleObjects` 上的线程（不依赖线程消息队列，模态循环中也不会丢）。
+        wake_event: usize,
+        /// 线程 id（`GetCurrentThreadId`），用于「已经在这条线程上」的判定。
         id: AtomicU32,
         /// 已投递但还没跑完的任务数。
         outstanding: AtomicUsize,
@@ -118,11 +129,10 @@ mod imp {
         }
 
         fn wake(&self) {
-            let id = self.id.load(Ordering::Acquire);
-            if id != 0 {
-                // SAFETY: 线程 id 来自 `GetCurrentThreadId`，消息队列已在建线程时建好。
+            if self.wake_event != 0 {
+                // SAFETY: `wake_event` 为有效的自动复位 Win32 Event 句柄。
                 unsafe {
-                    PostThreadMessageW(id, WM_WAKE, 0, 0);
+                    SetEvent(self.wake_event as HANDLE);
                 }
             }
         }
@@ -143,11 +153,21 @@ mod imp {
         }
 
         let label = module_label(module);
+        // SAFETY: 创建一个自动复位、初始未触发的匿名 Event，供队列唤醒。
+        let wake_handle = unsafe { CreateEventW(ptr::null_mut(), 0, 0, ptr::null()) };
+        if wake_handle.is_null() {
+            return Err(HostError::Load(format!(
+                "无法为「{label}」创建插件线程唤醒事件"
+            )));
+        }
+        let wake_event = wake_handle as usize;
+
         let (queue, receiver) = mpsc::channel::<Task>();
         let (ready_tx, ready_rx) = mpsc::channel::<u32>();
         let host = Arc::new(HostThread {
             label: label.clone(),
             queue,
+            wake_event,
             id: AtomicU32::new(0),
             outstanding: AtomicUsize::new(0),
             wedged: AtomicBool::new(false),
@@ -156,38 +176,72 @@ mod imp {
 
         let for_thread = Arc::clone(&host);
         let thread_name = format!("ai-daw-vst3-{label}");
-        thread::Builder::new()
+        let spawn_result = thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                // 第一次 PeekMessage 会把线程消息队列建起来，后面 PostThreadMessage 才投得进来。
+                // Kontakt 8 / 部分原生界面控件依赖 STA OLE（拖放、剪贴板、WebView/COM）。
+                // SAFETY: 每条线程配对调用 `OleInitialize` / `OleUninitialize`。
+                let ole_hr = unsafe { OleInitialize(ptr::null_mut()) };
+                // 第一次 PeekMessage 会把线程消息队列建起来。
                 // SAFETY: 标准 Win32 消息队列初始化。
                 unsafe {
                     let mut msg: MSG = std::mem::zeroed();
-                    PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+                    PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_NOREMOVE);
                 }
                 let id = unsafe { GetCurrentThreadId() };
                 for_thread.id.store(id, Ordering::Release);
                 let _ = ready_tx.send(id);
 
-                loop {
-                    // 先清空任务队列；闭包里可能又投递任务，所以循环到空为止。
+                'outer: loop {
+                    // 1) 先清空任务队列；闭包里可能又投递任务，所以循环到空为止。
                     while let Ok(task) = receiver.try_recv() {
                         task();
                     }
-                    // 没有任务就等消息：插件的窗口消息、以及唤醒用的 WM_WAKE 都从这里进来。
-                    // SAFETY: 标准 Win32 消息循环。
+                    // 2) 再把当前所有待处理的 Win32 消息派发完。
+                    // SAFETY: 标准 Win32 非阻塞消息泵。
                     unsafe {
                         let mut msg: MSG = std::mem::zeroed();
-                        let got = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
-                        if got <= 0 {
-                            break; // WM_QUIT 或出错：应用在退出
+                        while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                            if msg.message == WM_QUIT {
+                                break 'outer;
+                            }
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
                         }
-                        TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
+                    }
+                    // 3) 消息派发过程中可能又有任务入队：再看一眼再休眠。
+                    if let Ok(task) = receiver.try_recv() {
+                        task();
+                        continue;
+                    }
+                    // 4) 既无任务也无窗口消息：用内核事件 + 全部输入掩码一起等，不会像
+                    //    PostThreadMessageW 那样在窗口拖拽 / 菜单模态循环期间丢唤醒。
+                    // SAFETY: `for_thread.wake_event` 在本线程退出前保持有效。
+                    unsafe {
+                        let handle = for_thread.wake_event as HANDLE;
+                        MsgWaitForMultipleObjects(1, &handle, 0, INFINITE, QS_ALLINPUT);
                     }
                 }
-            })
-            .map_err(|error| HostError::Load(format!("无法为「{label}」启动插件线程：{error}")))?;
+
+                // SAFETY: 与线程开头配对清理 OLE 与事件句柄。
+                unsafe {
+                    if ole_hr >= 0 {
+                        OleUninitialize();
+                    }
+                    if for_thread.wake_event != 0 {
+                        CloseHandle(for_thread.wake_event as HANDLE);
+                    }
+                }
+            });
+
+        if let Err(error) = spawn_result {
+            unsafe {
+                CloseHandle(wake_event as HANDLE);
+            }
+            return Err(HostError::Load(format!(
+                "无法为「{label}」启动插件线程：{error}"
+            )));
+        }
 
         // 等线程把消息队列建好，否则紧接着的第一次投递会「投了但没人醒」。
         if ready_rx.recv_timeout(Duration::from_secs(2)).is_err() {
@@ -312,6 +366,35 @@ mod imp {
         host.wake();
     }
 
+    /// 把任务投递到已存在的 `module` 插件线程（不启动新线程、不阻塞、不修改 `wedged`）。
+    ///
+    /// 用于主线程同步路径需要把「关窗 / 释放」交给模块线程时：Windows 上主线程阻塞等
+    /// 另一个线程调 `DestroyWindow` 会死锁（`DestroyWindow` 会同步向主窗口发消息）。
+    /// 返回 `false` 表示该模块线程尚未创建或已退出。
+    pub fn post_on(module: &Path, task: impl FnOnce() + Send + 'static) -> bool {
+        let key = module_key(module);
+        let host = {
+            let Ok(map) = registry().lock() else {
+                return false;
+            };
+            let Some(host) = map.get(&key).map(Arc::clone) else {
+                return false;
+            };
+            host
+        };
+        if host.is_current() {
+            task();
+            return true;
+        }
+        let queued = host.queue.send(Box::new(task));
+        if queued.is_ok() {
+            host.wake();
+            true
+        } else {
+            false
+        }
+    }
+
     /// 这个模块是不是已经被判定「卡住」（只看状态，不会启动线程）。
     pub fn is_wedged(module: &Path) -> bool {
         registry()
@@ -334,6 +417,10 @@ mod imp {
         task: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, HostError> {
         crate::dispatch::on_main_thread(task)
+    }
+
+    pub fn post_on(_module: &Path, task: impl FnOnce() + Send + 'static) -> bool {
+        crate::dispatch::on_main_thread(task).is_ok()
     }
 
     pub fn post_service(_module: &Path, task: impl FnOnce() + Send + 'static) {
@@ -414,5 +501,30 @@ mod tests {
         })
         .expect("任务应执行");
         assert_eq!(first, second, "同一个模块的两次调用必须在同一条线程上");
+    }
+
+    /// `post_on` 能非阻塞地把任务投递到已启动的模块线程并唤醒执行。
+    #[test]
+    fn post_on_delivers_to_existing_module_thread() {
+        let module = fake("aidaw-test-post-on.vst3");
+        let absent = fake("aidaw-test-post-on-absent.vst3");
+        assert!(
+            !post_on(&absent, || {}),
+            "尚未启动的模块线程不应被 post_on 拉起"
+        );
+
+        let tid = run_on(&module, Duration::from_secs(2), || {
+            std::thread::current().id()
+        })
+        .expect("模块线程应就绪");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(post_on(&module, move || {
+            let _ = tx.send(std::thread::current().id());
+        }));
+        let ran_on = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("post_on 投递的任务应当被内核事件唤醒执行");
+        assert_eq!(ran_on, tid);
     }
 }

@@ -62,10 +62,24 @@ impl EditorHandle {
     /// 抢救不到状态，也不能让整个界面命令跟着卡死。
     pub fn save_state(&self) -> Vec<u8> {
         match self {
-            EditorHandle::Vst3(handle) => match lock_vst3(handle, STATE_LOCK_TIMEOUT) {
-                Some(plugin) => plugin.save_state().unwrap_or_default(),
-                None => Vec::new(),
-            },
+            EditorHandle::Vst3(handle) => {
+                let work_handle = handle.clone();
+                let work = move || {
+                    match lock_vst3(&work_handle, STATE_LOCK_TIMEOUT) {
+                        Some(plugin) => plugin.save_state().unwrap_or_default(),
+                        None => Vec::new(),
+                    }
+                };
+                match handle.module() {
+                    Some(module) => crate::plugin_thread::run_on(
+                        module,
+                        crate::plugin_thread::STATE_TIMEOUT,
+                        work,
+                    )
+                    .unwrap_or_default(),
+                    None => work(),
+                }
+            }
             EditorHandle::Clap(handle) => handle.save_state(),
             #[cfg(target_os = "macos")]
             EditorHandle::Au(handle) => handle.save_state(),
