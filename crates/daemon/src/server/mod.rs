@@ -643,7 +643,12 @@ async fn commands() -> impl IntoResponse {
     axum::Json(serde_json::json!({ "commands": all }))
 }
 
-#[cfg(test)]
+/// 这一组测试跑的是「无头 server + FakeHost」的派发路径。
+///
+/// 桌面构建里 HTTP 服务必须拿到 `AppHandle`（见 `serve_with_app`），并没有对应的
+/// 无头入口，硬跑只会在 `tauri_api` 里断言失败——所以这组只在无头构建
+/// （CI 用的 `--no-default-features`）下编译。
+#[cfg(all(test, not(feature = "desktop")))]
 mod tests {
     use super::*;
     use crate::daemon::Config;

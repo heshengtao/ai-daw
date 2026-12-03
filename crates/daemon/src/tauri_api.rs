@@ -136,6 +136,14 @@ mod stub {
     #[derive(Clone, Copy, Default)]
     pub struct Config;
 
+    /// 空壳窗口句柄（Windows）。
+    ///
+    /// 只为了让 `window.hwnd()?.0 as usize` 这种写法在无头构建里成立：
+    /// 字段类型刻意选 `isize`，与 `NativeWindow` 一致，转 usize 也合法。
+    #[cfg(target_os = "windows")]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct HWND(pub isize);
+
     /// 空壳窗口（只出现在桌面专用分支里）。
     #[derive(Clone, Default)]
     pub struct WebviewWindow;
@@ -160,6 +168,15 @@ mod stub {
         #[cfg(target_os = "macos")]
         pub fn ns_view(&self) -> Result<usize, String> {
             Ok(0)
+        }
+
+        /// 空壳：Windows 的原生窗口句柄（插件 `set_parent` 用）。
+        ///
+        /// 无头进程根本没有窗口，返回错误让调用方走「拿不到句柄」的既有分支——
+        /// 与桌面端窗口还没建好时是同一条路径，不需要为无头新增行为。
+        #[cfg(target_os = "windows")]
+        pub fn hwnd(&self) -> Result<HWND, String> {
+            Err("无头构建没有原生窗口".into())
         }
 
         pub fn show(&self) -> Result<(), String> {

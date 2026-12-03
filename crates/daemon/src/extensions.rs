@@ -568,6 +568,10 @@ mod tests {
     ///
     /// 这条测试钉住三件事：管理器能从数据目录装载、`list_extensions` 的 JSON 里有它、
     /// `mcp::tools::dispatch` 在找不到内置工具时会落到扩展宿主。
+    ///
+    /// 只用 `HeadlessHost`：桌面构建没有无头入口（扩展派发也要经 AppHandle），
+    /// 与 `server::tests` 同理，只在无头构建下编译。
+    #[cfg(not(feature = "desktop"))]
     #[test]
     fn extension_tools_are_dispatched_and_listed() {
         let dir = tempfile::tempdir().unwrap();
