@@ -15,10 +15,12 @@ use ai_daw_engine::model::{
 };
 use ai_daw_engine::op::OpRecord;
 use ai_daw_engine::registry::PluginSlot;
-use ai_daw_engine::render::{render_with_assets_progress, RenderOptions};
+use ai_daw_engine::render::{
+    render_with_assets_and_sidechain_only_progress, render_with_assets_progress, RenderOptions,
+};
 use ai_daw_engine::tempo::TempoMap;
 use ai_daw_engine::transport::TransportCommand;
-use ai_daw_engine::wav::wav_bytes;
+use ai_daw_engine::wav::{wav_bytes, write_wav_with_options, WavBitDepth, WavOptions};
 use ai_daw_host_vst3::{CatalogPlugin, EditorHandle, SkippedPlugin};
 use ai_daw_plugin_api::{MidiEvent, ParamInfo, PluginDescriptor};
 
@@ -355,11 +357,37 @@ pub(crate) fn render_offline(
     render_offline_with_progress(inputs, sample_rate, tail_seconds, |_, _| {})
 }
 
+/// 同 [`render_offline`]，另可指定「仅作侧链触发源」的轨道列表（用于分轨导出）。
+pub(crate) fn render_offline_with_sidechain(
+    inputs: RenderInputs,
+    sample_rate: u32,
+    tail_seconds: f64,
+    sidechain_only_tracks: &[TrackId],
+) -> AudioBuffer {
+    render_offline_with_progress_and_sidechain(
+        inputs,
+        sample_rate,
+        tail_seconds,
+        sidechain_only_tracks,
+        |_, _| {},
+    )
+}
+
 /// 同 [`render_offline`]，另外把渲染进度透给调用方（导出用它画进度条）。
 pub(crate) fn render_offline_with_progress(
     inputs: RenderInputs,
     sample_rate: u32,
     tail_seconds: f64,
+    on_progress: impl FnMut(usize, usize),
+) -> AudioBuffer {
+    render_offline_with_progress_and_sidechain(inputs, sample_rate, tail_seconds, &[], on_progress)
+}
+
+pub(crate) fn render_offline_with_progress_and_sidechain(
+    inputs: RenderInputs,
+    sample_rate: u32,
+    tail_seconds: f64,
+    sidechain_only_tracks: &[TrackId],
     on_progress: impl FnMut(usize, usize),
 ) -> AudioBuffer {
     let RenderInputs {
@@ -387,7 +415,18 @@ pub(crate) fn render_offline_with_progress(
             0.0
         },
     };
-    let buffer = render_with_assets_progress(&project, &registry, &options, &samples, on_progress);
+    let buffer = if sidechain_only_tracks.is_empty() {
+        render_with_assets_progress(&project, &registry, &options, &samples, on_progress)
+    } else {
+        render_with_assets_and_sidechain_only_progress(
+            &project,
+            &registry,
+            &options,
+            &samples,
+            sidechain_only_tracks,
+            on_progress,
+        )
+    };
 
     // 预览 / 导出没有把警告回传界面的通道，至少写到 stderr（MCP 会把它们写进分析结果）。
     let warnings = warnings.lock().unwrap();
@@ -3182,6 +3221,26 @@ fn emit_export(
 ///
 /// 渲染与编码都在阻塞线程池上跑，并且**边走边发** `engine://export` 进度事件——界面由此画顶边
 /// 进度条，同时继续响应其它操作（发事件是发后即忘，不会回头等界面）。
+pub(crate) fn parse_wav_options(
+    bit_depth: Option<&str>,
+    dither: bool,
+) -> Result<WavOptions, String> {
+    let depth = match bit_depth.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("16") | Some("int16") | Some("pcm16") => WavBitDepth::Int16,
+        Some("24") | Some("int24") | Some("pcm24") => WavBitDepth::Int24,
+        Some("32f") | Some("float32") | Some("f32") | Some("float") => WavBitDepth::Float32,
+        Some(other) => {
+            return Err(format!(
+                "不支持的 WAV 位深 `{other}`（支持 \"16\" / \"24\" / \"32f\"）"
+            ))
+        }
+    };
+    Ok(WavOptions {
+        bit_depth: depth,
+        dither,
+    })
+}
+
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn export_audio(
     app: crate::tauri_api::AppHandle,
@@ -3190,9 +3249,20 @@ pub async fn export_audio(
     sample_rate: u32,
     format: ExportFormat,
     bitrate_kbps: Option<u32>,
+    bit_depth: Option<String>,
+    dither: Option<bool>,
 ) -> Result<String, String> {
     let _ = app;
-    export_audio_impl(&state, path, sample_rate, format, bitrate_kbps).await
+    export_audio_impl(
+        &state,
+        path,
+        sample_rate,
+        format,
+        bitrate_kbps,
+        bit_depth,
+        dither,
+    )
+    .await
 }
 
 /// 导出音频的无窗口实现：进度走 `Host`，桌面与浏览器一致。
@@ -3202,8 +3272,11 @@ pub async fn export_audio_impl(
     sample_rate: u32,
     format: ExportFormat,
     bitrate_kbps: Option<u32>,
+    bit_depth: Option<String>,
+    dither: Option<bool>,
 ) -> Result<String, String> {
     validate_sample_rate(sample_rate)?;
+    let wav_options = parse_wav_options(bit_depth.as_deref(), dither.unwrap_or(false))?;
     // 同样只在锁内克隆，渲染与写盘都放到阻塞线程池，避免卡住主线程。
     let inputs = render_inputs(state);
     let host = Arc::clone(state.host());
@@ -3223,8 +3296,10 @@ pub async fn export_audio_impl(
 
         emit_export(&*host, &progress_path, "encoding", 0, None, None);
         let written = match format {
-            ExportFormat::Wav => ai_daw_engine::wav::write_wav(&path, &buffer, sample_rate)
-                .map_err(|e| e.to_string()),
+            ExportFormat::Wav => {
+                write_wav_with_options(&path, &buffer, sample_rate, wav_options)
+                    .map_err(|e| e.to_string())
+            }
             ExportFormat::Mp3 => {
                 let bitrate = bitrate_kbps.unwrap_or(ai_daw_engine::mp3::DEFAULT_BITRATE_KBPS);
                 ai_daw_engine::mp3::write_mp3(&path, &buffer, sample_rate, bitrate)
@@ -4005,6 +4080,56 @@ pub(crate) fn plugin_descriptor_with(
         ));
     }
     ai_daw_host_vst3::inspect_catalog_plugin(entry, |plugin| plugin.descriptor())
+        .map_err(|e| e.to_string())
+}
+
+/// 取某个插件自报的出厂预设清单（内置或外部）。
+pub(crate) fn plugin_factory_presets_with(
+    catalog: &[CatalogPlugin],
+    plugin_id: &str,
+) -> Result<Vec<ai_daw_plugin_api::FactoryPreset>, String> {
+    if let Some(plugin) = crate::plugins::builtin_instance(plugin_id) {
+        return Ok(plugin.factory_presets());
+    }
+    let entry = catalog
+        .iter()
+        .find(|e| e.id == plugin_id)
+        .ok_or_else(|| format!("未知插件：{plugin_id}"))?;
+    if let Some(info) = crate::plugins::loaded_info(plugin_id) {
+        return Ok(info.factory_presets.clone());
+    }
+    if let Some(blocked) = crate::quarantine::get(&entry.path) {
+        return Err(format!(
+            "插件「{}」上次加载未响应，已隔离；重新扫描插件即可重试（{}）",
+            entry.name, blocked.reason
+        ));
+    }
+    ai_daw_host_vst3::inspect_catalog_plugin(entry, |plugin| plugin.factory_presets())
+        .map_err(|e| e.to_string())
+}
+
+/// 按插件自身映射把参数值格式化成人类可读文本（如 `440.00 Hz` / `-6.0 dB`）。
+pub(crate) fn format_plugin_param_with(
+    catalog: &[CatalogPlugin],
+    plugin_id: &str,
+    param: &str,
+    value: f32,
+) -> Result<Option<String>, String> {
+    let pid = ai_daw_plugin_api::ParamId(param.to_string());
+    if let Some(plugin) = crate::plugins::builtin_instance(plugin_id) {
+        return Ok(plugin.format_param(&pid, value));
+    }
+    let entry = catalog
+        .iter()
+        .find(|e| e.id == plugin_id)
+        .ok_or_else(|| format!("未知插件：{plugin_id}"))?;
+    if let Some(blocked) = crate::quarantine::get(&entry.path) {
+        return Err(format!(
+            "插件「{}」上次加载未响应，已隔离；重新扫描插件即可重试（{}）",
+            entry.name, blocked.reason
+        ));
+    }
+    ai_daw_host_vst3::inspect_catalog_plugin(entry, move |plugin| plugin.format_param(&pid, value))
         .map_err(|e| e.to_string())
 }
 
@@ -5220,6 +5345,7 @@ mod tests {
         p.transport.tempo = 120.0;
         p.tracks = vec![Track {
             meta: None,
+            output: None,
             id: TrackId(1),
             name: "a".into(),
             instrument: None,

@@ -56,7 +56,10 @@
 | `rescan_plugins` | — | 重新扫描本机插件目录（装完新插件后调用）。较慢。 |
 | `search_plugin_store` | `query`,`kind?`,`limit?` | 搜**可下载**插件（注册表），返回候选 + 不下载的替代方案。**只读，不下载**。 |
 | `install_plugin` | `slug`,`confirm`,`acknowledged_host?` | **高风险**：下载并安装注册表插件。必须用户明确同意且 `confirm=true`；**第三方下载域名**（`needs_acknowledgement=true`）还要把用户看过的域名传进 `acknowledged_host`，否则会被拒绝。 |
-| `describe_plugin` | `plugin_id`,`query?`,`max_params?` | 单件的全部音色参数 + 用户预设 + 用法提示。`query` 只在**这一件**内部缩小范围；MIDI CC 映射这类管道参数不返回（用 `param_hidden` 报个数）。 |
+| `describe_plugin` | `plugin_id`,`query?`,`max_params?` | 单件的全部音色参数（含 `unit`、`step_count`、`value_labels`、`group`、`is_bypass`）+ 用户预设 + 用法提示。`query` 只在**这一件**内部缩小范围；MIDI CC 映射这类管道参数不返回（用 `param_hidden` 报个数）。 |
+| `format_plugin_param` | `track`,`param`,`value`,`effect?` | 查询实时实例的参数显示文本（如 `"1.20 kHz"` / `"-6.0 dB"` / `"4:1"`），用于确认归一化值对应的真实工程量。 |
+| `list_factory_presets` | `track`,`effect?` | 列出第三方 VST3 / CLAP / AU 插件实例自带的出厂预设索引与名称。 |
+| `load_factory_preset` | `track`,`index`,`effect?` | 加载第三方插件的指定出厂预设，并把快照回写工程（可撤销）。 |
 | `list_synth_presets` | `category?`,`query?` | **内置合成器的 36 条出厂音色**：id / 中文名 / 分类 / 描述 / 完整参数补丁。捏音色从它开始，不用猜。 |
 | `set_track_instrument` | `track`,`plugin_id` | 挂/换乐器；`plugin_id` 可以是 id 或名字（`JC303`）。回执里会说明这件乐器是什么、建议怎么用。 |
 | `set_param` | `track`,`param`,`value` | 调**一个**乐器参数（`param` 用 `describe_plugin` 查）。 |
@@ -67,6 +70,9 @@
 | `move_effect` | `track`,`from`,`to` | 调整效果器在链中的顺序（0 起）。 |
 | `set_effect_param` | `track`,`index`,`param`,`value` | 调**一个**效果器参数（`param` 用 `describe_plugin` 查）。 |
 | `set_effect_params` | `track`,`index`,`params` | **一次写入**一个效果器的整组参数（一个撤销步）——调混响/延迟/压缩的主入口。 |
+| `set_effect_enabled` | `track`,`index`,`enabled` | 开关轨道效果器旁通（不删除参数与侧链连线）。 |
+| `set_effect_sidechain` | `track`,`index`,`source_track?` | 为效果器指定外置侧链触发源轨（支持 `builtin.compressor` 及带多输入总线/辅助端口的 VST3 / CLAP / AU 压缩器/动态插件）；`null` 清除。 |
+| `add_master_effect` / `remove_master_effect` / `move_master_effect` / `set_master_effect_param` / `set_master_effect_params` / `set_master_effect_enabled` / `set_master_effect_sidechain` | `plugin_id` / `index` / `params` / `enabled` / `source_track` | **主总线效果链管理**：在总加之后、Master 推子之前挂接参数 EQ / 总线压缩 / 真峰值限幅器等。 |
 | `apply_preset` | `track`,`params`,`effects` | 一次写整组乐器参数 + 整条效果链（`effects` 是**替换**，不是追加）。 |
 | `list_presets` | — | 全部**用户预设**（跨工程）：id / 名字 / 归属插件 / 参数快照。 |
 | `save_preset` | `name`,`plugin_id`,`params` | 把一组参数快照存成新的用户预设。 |
@@ -126,7 +132,7 @@
   `builtin.synth.drums` 只是旧的底鼓预设，不要拿它当鼓组。
   独奏弦乐（violin / viola / cello / contrabass）与小号按**单声部**写；圆号齐奏、弦乐群奏可以叠和弦。
   `builtin.strings` 的长音采样偏短，需要持续长音时用 `builtin.slow_strings` 或 `builtin.synth_strings_2`。
-- 内置效果器：`builtin.delay` / `builtin.reverb` / `builtin.chorus` / `builtin.drive` / `builtin.eq`。
+- 内置效果器：`builtin.delay` / `builtin.reverb` / `builtin.chorus` / `builtin.drive` / `builtin.eq`（简易两段）/ **`builtin.parametric_eq`（6 段 64-bit 参数均衡器：`hpf_on`/`hpf_freq`/`hpf_q` + `low_*` + `mid1_*` + `mid2_*` + `high_*` + `lpf_on`/`lpf_freq`/`lpf_q` + `output_db`/`mix`）** / `builtin.compressor` / `builtin.limiter`（含真峰值保护与 lookahead PDC）。
 - 效果链是**有序**的：`add_effect` 追加到末尾；`apply_preset` 的 `effects` 整体替换（想保留的现有效果器
   要一并写回，否则会被清掉）。
 - 插件原生界面只在桌面端点得开；MCP 侧只负责参数与状态。
@@ -142,7 +148,7 @@
   但插件自己要开 MPE 才会按 MPE 解释。
 - **内置合成器**：逐音表达，复音也能各自弯曲。
 - 弯音范围默认 ±2 半音；音源不是这个范围时，用 `set_track_meta(track, pitch_bend_range=<半音>)`
-  改（0.01–24）。改完不需要重新挂乐器。
+  改（0.01–48，支持 MPE ±48 半音）。首帧渲染/重置时播放器会自动向插件下发 RPN 0,0（及 MPE 下 Master/Member 的 RPN 0,6 + RPN 0,0），不需要重新挂乐器。
 - 这些技法写在音符的 `expr` 上，不是插件参数：见 `note.md`。
 - 奏法（泛音 / 闷音 / 击勾弦）优先用 `list_articulation_maps` 查随包映射库，再
   `import_articulation_map` 导入；只有库里没有时才用 `set_articulations` + `set_note_tag`

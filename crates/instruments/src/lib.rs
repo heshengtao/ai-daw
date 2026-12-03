@@ -446,6 +446,39 @@ impl SoundFontPlugin {
         }
     }
 
+    fn apply_pitch_bend_range_to_synth(&mut self) {
+        let Some(synth) = self.synth.as_mut() else {
+            return;
+        };
+        let clamped = self.pitch_bend_range.clamp(0.01, 48.0);
+        let total_cents = (clamped * 100.0).round().max(1.0) as i32;
+        let semis = (total_cents / 100).clamp(0, 127);
+        let cents = (total_cents % 100).clamp(0, 99);
+        for ch in 0..16i32 {
+            // RPN 0,0：Pitch Bend Sensitivity（CC101=0, CC100=0, CC6=半音, CC38=音分）
+            synth.process_midi_message(ch, 0xB0, 101, 0);
+            synth.process_midi_message(ch, 0xB0, 100, 0);
+            synth.process_midi_message(ch, 0xB0, 6, semis);
+            synth.process_midi_message(ch, 0xB0, 38, cents);
+            // Null RPN（CC101=127, CC100=127）避免后续 Data Entry 误改
+            synth.process_midi_message(ch, 0xB0, 101, 127);
+            synth.process_midi_message(ch, 0xB0, 100, 127);
+        }
+    }
+
+    fn configure_channels(&mut self) {
+        if let Some(synth) = self.synth.as_mut() {
+            for ch in 0..16i32 {
+                if self.bank != 0 {
+                    synth.process_midi_message(ch, 0xB0, 0x00, self.bank & 0x7F);
+                    synth.process_midi_message(ch, 0xB0, 0x20, (self.bank >> 7) & 0x7F);
+                }
+                synth.process_midi_message(ch, 0xC0, self.program, 0);
+            }
+        }
+        self.apply_pitch_bend_range_to_synth();
+    }
+
     fn render_range(&mut self, audio: &mut [&mut [f32]], start: usize, end: usize) {
         if end <= start {
             return;
@@ -519,22 +552,30 @@ impl Plugin for SoundFontPlugin {
     fn params(&self) -> Vec<ParamInfo> {
         vec![
             ParamInfo {
-                id: "gain".into(),
-                name: "音量".into(),
-                min: 0.0,
-                max: 4.0,
-                default: self.default_gain,
-                automatable: true,
+                unit: Some("×".into()),
+                ..ParamInfo::basic("gain", "音量", 0.0, 4.0, self.default_gain, true)
             },
             ParamInfo {
-                id: "tone".into(),
-                name: "音色".into(),
-                min: 0.0,
-                max: 1.0,
-                default: 1.0,
-                automatable: true,
+                unit: Some("%".into()),
+                ..ParamInfo::basic("tone", "音色", 0.0, 1.0, 1.0, true)
             },
         ]
+    }
+
+    fn format_param(&self, id: &ParamId, value: f32) -> Option<String> {
+        match id.0.as_str() {
+            "gain" => Some(format!("{:.2}×", value.clamp(0.0, 4.0))),
+            "tone" => {
+                let t = value.clamp(0.0, 1.0);
+                if t >= 0.999 {
+                    Some("Bypass (100%)".into())
+                } else {
+                    let fc = 200.0 * 100.0f64.powf(t as f64);
+                    Some(format!("{fc:.0} Hz ({:.0}%)", t * 100.0))
+                }
+            }
+            _ => None,
+        }
     }
 
     fn get_param(&self, id: &ParamId) -> Option<f32> {
@@ -574,28 +615,23 @@ impl Plugin for SoundFontPlugin {
         // 空间感交给轨道效果链；采样器自己的 reverb/chorus 会重复染色。
         settings.enable_reverb_and_chorus = false;
         self.synth = Synthesizer::new(&font, &settings).ok();
-        if let Some(synth) = self.synth.as_mut() {
-            // bank 用 CC0（低位）/ CC32（高位）两个 7-bit 消息拼出来，与 SF2 的 rpg 编号一致。
-            if self.bank != 0 {
-                synth.process_midi_message(0, 0xB0, 0x00, self.bank & 0x7F);
-                synth.process_midi_message(0, 0xB0, 0x20, (self.bank >> 7) & 0x7F);
-            }
-            synth.process_midi_message(0, 0xC0, self.program, 0);
-        }
+        self.configure_channels();
     }
 
     fn set_pitch_bend_range(&mut self, semitones: f32) {
         self.pitch_bend_range = if semitones.is_finite() && semitones > 0.0 {
-            semitones.clamp(0.01, 24.0)
+            semitones.clamp(0.01, 48.0)
         } else {
             2.0
         };
+        self.apply_pitch_bend_range_to_synth();
     }
 
     fn reset(&mut self) {
         if let Some(synth) = self.synth.as_mut() {
             synth.reset();
         }
+        self.configure_channels();
         self.tone_l = 0.0;
         self.tone_r = 0.0;
     }
@@ -684,6 +720,7 @@ mod tests {
             block_size: 256,
             tempo: 120.0,
             playing: true,
+            ..ProcessContext::default()
         };
         let mut left = vec![0.0f32; 2048];
         let mut right = vec![0.0f32; 2048];
@@ -752,6 +789,7 @@ mod tests {
                 block_size: 256,
                 tempo: 120.0,
                 playing: true,
+                ..ProcessContext::default()
             };
             let mut left = vec![0.0f32; 8192];
             let mut right = vec![0.0f32; 8192];
@@ -855,11 +893,92 @@ mod tests {
             block_size: 64,
             tempo: 120.0,
             playing: true,
+            ..ProcessContext::default()
         };
         let mut left = [1.0f32; 64];
         let mut right = [1.0f32; 64];
         p.process(&ctx, &mut [&mut left, &mut right], &[]);
         assert!(left.iter().all(|s| *s == 0.0));
         assert!(right.iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn non_zero_channels_receive_preset_and_reset_preserves_it() {
+        let render_ch = |ch: u8, reset_first: bool| {
+            let mut p = SoundFontPlugin::new(Kind::Violin);
+            p.prepare(48_000.0, 256);
+            if reset_first {
+                p.reset();
+            }
+            let ctx = ProcessContext {
+                sample_rate: 48_000.0,
+                block_size: 256,
+                tempo: 120.0,
+                playing: true,
+                ..ProcessContext::default()
+            };
+            let mut l = vec![0.0f32; 2048];
+            let mut r = vec![0.0f32; 2048];
+            p.process(
+                &ctx,
+                &mut [&mut l, &mut r],
+                &[TimedMidiEvent {
+                    frame: 0,
+                    channel: ch,
+                    event: MidiEvent::NoteOn {
+                        note: 69,
+                        velocity: 100,
+                    },
+                }],
+            );
+            l
+        };
+        let ch0 = render_ch(0, false);
+        let ch2 = render_ch(2, false);
+        let ch2_after_reset = render_ch(2, true);
+        assert_eq!(ch0, ch2, "通道 2 必须和小提琴主通道 0 播放同一预设");
+        assert_eq!(ch2, ch2_after_reset, "reset 后不能丢掉预设选择");
+    }
+
+    #[test]
+    fn set_pitch_bend_range_syncs_rpn_to_rustysynth() {
+        let render_bend = |range: f32, cents: i16| {
+            let mut p = SoundFontPlugin::new(Kind::ElectricGuitar);
+            p.prepare(48_000.0, 256);
+            p.set_pitch_bend_range(range);
+            let ctx = ProcessContext {
+                sample_rate: 48_000.0,
+                block_size: 256,
+                tempo: 120.0,
+                playing: true,
+                ..ProcessContext::default()
+            };
+            let mut l = vec![0.0f32; 8192];
+            let mut r = vec![0.0f32; 8192];
+            p.process(
+                &ctx,
+                &mut [&mut l, &mut r],
+                &[
+                    TimedMidiEvent::on_main(
+                        0,
+                        MidiEvent::NoteOn {
+                            note: 60,
+                            velocity: 100,
+                        },
+                    ),
+                    TimedMidiEvent::on_main(0, MidiEvent::PitchBend { cents }),
+                ],
+            );
+            l
+        };
+        let plus_2st = render_bend(2.0, 200);
+        let plus_12st = render_bend(12.0, 1200);
+        let crossings = |x: &[f32]| x.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        assert!(
+            crossings(&plus_12st) > crossings(&plus_2st) + 20,
+            "设置 12 半音弯音范围并推满 1200 音分，过零率应明显高于 2 半音（2st={} vs 12st={}）",
+            crossings(&plus_2st),
+            crossings(&plus_12st)
+        );
     }
 }

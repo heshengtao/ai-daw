@@ -72,6 +72,34 @@ impl TempoMap {
         (s.num, s.den)
     }
 
+    /// `beat` 所在的小节编号（0 起）与该小节起点的拍位置（无分配）。
+    pub fn bar_info_at(&self, beat: f64) -> (i32, f64) {
+        if !(beat > 0.0) {
+            return (0, 0.0);
+        }
+        let mut bar_num = 0i32;
+        let mut cursor = 0.0f64;
+        for (i, s) in self.segments.iter().enumerate() {
+            let bar_beats = f64::from(s.num.max(1)) * 4.0 / f64::from(s.den.max(1));
+            let seg_end = self
+                .segments
+                .get(i + 1)
+                .map(|n| n.start_beat)
+                .unwrap_or(f64::INFINITY);
+            if beat < seg_end {
+                let offset = (beat - cursor).max(0.0);
+                let bars_in = (offset / bar_beats).floor() as i32;
+                let bar_start = cursor + f64::from(bars_in) * bar_beats;
+                return (bar_num + bars_in, bar_start);
+            }
+            let span = (seg_end - cursor).max(0.0);
+            let bars_in = (span / bar_beats).ceil() as i32;
+            bar_num += bars_in;
+            cursor = seg_end;
+        }
+        (bar_num, cursor)
+    }
+
     /// 拍 → 秒（分段积分）。
     pub fn beats_to_seconds(&self, beats: f64) -> f64 {
         if !(beats > 0.0) {
@@ -156,5 +184,21 @@ mod tests {
             let back = m.seconds_to_beats(m.beats_to_seconds(beat));
             assert!((back - beat).abs() < 1e-9, "beat={beat} back={back}");
         }
+    }
+
+    #[test]
+    fn bar_info_tracks_mixed_meters() {
+        let mut t = Transport::default(); // 4/4
+        t.keyframes.push(Keyframe {
+            beat: 8.0,
+            tempo: 120.0,
+            time_sig_num: 3,
+            time_sig_den: 4,
+        });
+        let m = TempoMap::from_transport(&t);
+        assert_eq!(m.bar_info_at(0.0), (0, 0.0));
+        assert_eq!(m.bar_info_at(5.5), (1, 4.0));
+        assert_eq!(m.bar_info_at(8.0), (2, 8.0));
+        assert_eq!(m.bar_info_at(11.5), (3, 11.0));
     }
 }

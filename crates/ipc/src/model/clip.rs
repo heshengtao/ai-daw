@@ -6,11 +6,20 @@ use super::track::TrackId;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ClipId(pub u64);
 
-/// 音符级音高表达：推弦 / 滑音 / 揉弦。
-///
-/// 全部是标量，保持 [`Note`] 为 `Copy`。位置单位是「相对起音的拍」，音高单位是音分
-/// （100 音分 = 1 个半音），速率单位是 Hz。默认值不会写进工程 JSON。
+/// 音高曲线上的一个断点（相对起音的拍位置 + 音分偏移）。
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct PitchPoint {
+    /// 相对起音的拍位置（`>= 0.0`）。
+    pub beat: f32,
+    /// 音高偏移（音分，`100` = 1 个半音）。
+    pub cents: i16,
+}
+
+/// 音符级音高表达：推弦 / 滑音 / 揉弦 / 多点音高曲线。
+///
+/// 位置单位是「相对起音的拍」，音高单位是音分（100 音分 = 1 个半音），速率单位是 Hz。
+/// 默认值不会写进工程 JSON。当 `points` 非空时优先按多点分段线性包络求值，并与揉弦叠加。
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PitchExpression {
     /// 起音时的音高偏移（音分）。预推弦 = 200（起音就在目标音高上）。
     #[serde(default, skip_serializing_if = "is_zero_i16")]
@@ -33,6 +42,9 @@ pub struct PitchExpression {
     /// 揉弦渐入时长（拍）；0 = 立即满深度。
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub vibrato_fade: f32,
+    /// 可选多点音高曲线（按 `beat` 升序分段线性插值；相同 `beat` 取后者形成阶跃）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<PitchPoint>,
 }
 
 impl PitchExpression {
@@ -45,6 +57,7 @@ impl PitchExpression {
         vibrato_rate: 0.0,
         vibrato_delay: 0.0,
         vibrato_fade: 0.0,
+        points: Vec::new(),
     };
 
     /// 音高偏移上界（音分）：两个八度，足够推弦 / 滑音，同时挡住荒谬输入。
@@ -57,15 +70,17 @@ impl PitchExpression {
     pub const MAX_VIBRATO_BEATS: f32 = 256.0;
     /// 未指定揉弦速率时的默认值（Hz）。
     pub const DEFAULT_VIBRATO_RATE: f32 = 5.5;
+    /// 多点曲线允许的最大断点数。
+    pub const MAX_POINTS: usize = 256;
 
     /// 是否完全没有可听的音高表达。
     ///
-    /// 只看三个「有声音」的分量：只设置了揉弦速率 / 延迟但深度为 0 时仍算「无表达」。
+    /// 只看有声音的分量：只设置了揉弦速率 / 延迟但深度为 0 且无曲线点时仍算「无表达」。
     pub fn is_none(&self) -> bool {
-        self.bend == 0 && self.bend_to == 0 && self.vibrato == 0
+        self.bend == 0 && self.bend_to == 0 && self.vibrato == 0 && self.points.is_empty()
     }
 
-    /// 归一化：夹紧所有字段，非有限值回落到 0。
+    /// 归一化：夹紧所有字段，非有限值回落到 0；多点曲线按 `beat` 稳定升序排列。
     pub fn normalize(self) -> Self {
         let clamp_cents = |v: i16| v.clamp(-Self::MAX_CENTS, Self::MAX_CENTS);
         let finite_or_zero = |v: f32| if v.is_finite() { v } else { 0.0 };
@@ -80,6 +95,16 @@ impl PitchExpression {
                 finite_or_zero(self.vibrato_fade).clamp(0.0, Self::MAX_VIBRATO_BEATS),
             )
         };
+        let mut points: Vec<PitchPoint> = self
+            .points
+            .into_iter()
+            .take(Self::MAX_POINTS)
+            .map(|p| PitchPoint {
+                beat: finite_or_zero(p.beat).clamp(0.0, Self::MAX_TIME_BEATS),
+                cents: clamp_cents(p.cents),
+            })
+            .collect();
+        points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
         Self {
             bend: clamp_cents(self.bend),
             bend_to: clamp_cents(self.bend_to),
@@ -88,15 +113,35 @@ impl PitchExpression {
             vibrato_rate: rate,
             vibrato_delay: delay,
             vibrato_fade: fade,
+            points,
         }
     }
 
     /// 在「相对起音 `at_beats` 拍」处求总音高偏移（音分）。
     ///
-    /// 推弦分量 + 揉弦分量相加；结果夹到 ±[`MAX_CENTS`](Self::MAX_CENTS)。
+    /// 当 `points` 非空时按多点分段线性插值；否则使用三参数推弦模型；最后叠加揉弦分量并夹到
+    /// ±[`MAX_CENTS`](Self::MAX_CENTS)。
     pub fn cents_at(&self, at_beats: f64, duration_beats: f64) -> f32 {
         let t = at_beats.max(0.0);
-        let mut cents = if self.bend_time <= 0.0 {
+        let mut cents = if !self.points.is_empty() {
+            match self.points.iter().rposition(|p| f64::from(p.beat) <= t) {
+                None => f32::from(self.points[0].cents),
+                Some(i) if i + 1 >= self.points.len() => f32::from(self.points[i].cents),
+                Some(i) => {
+                    let b0 = f64::from(self.points[i].beat);
+                    let b1 = f64::from(self.points[i + 1].beat);
+                    let c0 = f32::from(self.points[i].cents);
+                    let c1 = f32::from(self.points[i + 1].cents);
+                    let span = b1 - b0;
+                    if span <= f64::EPSILON {
+                        c1
+                    } else {
+                        let progress = ((t - b0) / span).clamp(0.0, 1.0) as f32;
+                        c0 + (c1 - c0) * progress
+                    }
+                }
+            }
+        } else if self.bend_time <= 0.0 {
             // 预推弦 / 瞬间滑到目标音高。
             f32::from(self.bend_to)
         } else {
@@ -457,7 +502,7 @@ impl NotePatch {
             volume: self.volume.unwrap_or(note.volume),
             offset: self.offset.unwrap_or(note.offset),
             legato: self.legato.unwrap_or(note.legato),
-            expr: self.expr.unwrap_or(note.expr),
+            expr: self.expr.clone().unwrap_or(note.expr),
         }
     }
 }
@@ -822,6 +867,7 @@ mod tests {
                 vibrato_rate: 5.5,
                 vibrato_delay: 0.5,
                 vibrato_fade: 0.25,
+                points: Vec::new(),
             },
             ..plain
         };
@@ -839,6 +885,7 @@ mod tests {
             vibrato_rate: f32::NAN,
             vibrato_delay: -1.0,
             vibrato_fade: f32::INFINITY,
+            points: Vec::new(),
         }
         .normalize();
         assert_eq!(expr.vibrato_rate, 0.0);
@@ -882,6 +929,7 @@ mod tests {
             vibrato_rate: 1e9,
             vibrato_delay: 1e9,
             vibrato_fade: -5.0,
+            points: Vec::new(),
         }
         .normalize();
         assert_eq!(expr.bend, PitchExpression::MAX_CENTS);
@@ -1165,5 +1213,34 @@ mod tests {
         };
         let out = patch.apply_to(note);
         assert_eq!((out.channel, out.pressure), (Some(9), Some(64)));
+    }
+
+    #[test]
+    fn pitch_expression_points_piecewise_linear_vibrato_and_legacy_serde() {
+        let legacy: PitchExpression = serde_json::from_str(r#"{"bend":100}"#).unwrap();
+        assert!(legacy.points.is_empty());
+        let json = serde_json::to_string(&legacy).unwrap();
+        assert!(!json.contains("points"));
+
+        let curve = PitchExpression {
+            vibrato: 20,
+            vibrato_rate: 5.0,
+            points: vec![
+                PitchPoint { beat: 2.0, cents: 0 },
+                PitchPoint { beat: 0.5, cents: 200 },
+                PitchPoint { beat: 0.0, cents: 0 },
+                PitchPoint { beat: 0.5, cents: 100 },
+            ],
+            ..PitchExpression::NONE
+        }
+        .normalize();
+        assert_eq!(curve.points.len(), 4);
+        assert_eq!(curve.points[0].beat, 0.0);
+        // At beat 0.25 (halfway from (0,0) to (0.5,200)) + 20 * sin(2pi * 5 * 0.25 = 2.5pi = +20)
+        let mid = curve.cents_at(0.25, 4.0);
+        assert!((mid - 120.0).abs() < 0.5, "got {mid}");
+        // At beat 0.5 exact duplicate beats: takes latter point (100), sin(5pi) = 0
+        let at_step = curve.cents_at(0.5, 4.0);
+        assert!((at_step - 100.0).abs() < 0.5, "got {at_step}");
     }
 }

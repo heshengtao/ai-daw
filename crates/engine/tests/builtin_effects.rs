@@ -32,6 +32,7 @@ fn project(effects: Vec<PluginInstance>) -> Project {
     p.transport.tempo = 120.0;
     p.tracks.push(Track {
         meta: None,
+        output: None,
         id: TrackId(1),
         name: "Synth".into(),
         instrument: Some(PluginInstance {

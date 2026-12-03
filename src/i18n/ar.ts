@@ -2100,6 +2100,8 @@ const ar: Record<string, string> = {
   "drive.note": "تشويه قصّ ناعم · الدرايف / النبرة / المزيج",
   "eq.name": "EQ",
   "eq.note": "EQ بنطاقين (باس / تريبل) · شفاف عند الحياد",
+  "parametricEq.name": "معادل ترددات بارامتري",
+  "parametricEq.note": "معادل ترددات 64-بت بـ 6 نطاقات (HPF + Low Shelf + 2×Peak + High Shelf + LPF)",
   "compressor.name": "ضاغط",
   "compressor.note": "ضغط مرتبط بالستيريو · بلا زمن تأخير · جاهز للسلسلة الجانبية (يكبت مسارًا مقابل آخر)",
   "limiter.name": "محدد",

@@ -22,6 +22,8 @@ pub const BUILTIN_CHORUS: &str = ai_daw_effects::CHORUS_ID;
 pub const BUILTIN_DRIVE: &str = ai_daw_effects::DRIVE_ID;
 /// 内置两段 EQ 的插件 id。
 pub const BUILTIN_EQ: &str = ai_daw_effects::EQ_ID;
+/// 内置 6 段参数均衡器的插件 id。
+pub const BUILTIN_PARAMETRIC_EQ: &str = ai_daw_effects::PARAMETRIC_EQ_ID;
 /// 内置压缩器的插件 id。
 pub const BUILTIN_COMPRESSOR: &str = ai_daw_effects::COMPRESSOR_ID;
 /// 内置限幅器的插件 id。
@@ -253,6 +255,9 @@ impl PluginRegistry {
         r.register(BUILTIN_CHORUS, |_track, _slot| Box::new(ai_daw_effects::Chorus::new()));
         r.register(BUILTIN_DRIVE, |_track, _slot| Box::new(ai_daw_effects::Drive::new()));
         r.register(BUILTIN_EQ, |_track, _slot| Box::new(ai_daw_effects::Eq::new()));
+        r.register(BUILTIN_PARAMETRIC_EQ, |_track, _slot| {
+            Box::new(ai_daw_effects::ParametricEq::new())
+        });
         // 动态处理：压缩器（0 延迟，可接侧链）+ 限幅器（前瞻，建议挂主总线）。
         r.register(BUILTIN_COMPRESSOR, |_track, _slot| {
             Box::new(ai_daw_effects::Compressor::new())
@@ -328,6 +333,7 @@ mod tests {
             BUILTIN_CHORUS,
             BUILTIN_DRIVE,
             BUILTIN_EQ,
+            BUILTIN_PARAMETRIC_EQ,
             BUILTIN_COMPRESSOR,
             BUILTIN_LIMITER,
         ] {
@@ -419,7 +425,7 @@ mod tests {
         assert_eq!(p.descriptor().id, "vst3:deadbeef");
         assert!(p.is_placeholder(), "缺失插件必须自报为占位（重建时据此不复用）");
 
-        let ctx = ProcessContext { sample_rate: 48_000.0, block_size: 4, tempo: 120.0, playing: true };
+        let ctx = ProcessContext { sample_rate: 48_000.0, block_size: 4, tempo: 120.0, playing: true, ..ProcessContext::default() };
         let mut left = [1.0f32; 4];
         let mut right = [1.0f32; 4];
         p.process(&ctx, &mut [&mut left, &mut right], &[]);

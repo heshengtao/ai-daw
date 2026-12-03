@@ -39,21 +39,46 @@ fn empty_yield_sink() -> YieldSink {
     Arc::new(Mutex::new(None))
 }
 
-/// dB → 线性增益。
+/// dB → 线性增益。推子拉到底（`<= MIN_GAIN_DB`，含 `-inf`）时返回严格 0.0（完全静音）。
 pub(crate) fn db_to_linear(db: f32) -> f32 {
-    10f32.powf(db / 20.0)
+    if db <= MixerChannel::MIN_GAIN_DB {
+        0.0
+    } else {
+        10f32.powf(db / 20.0)
+    }
 }
 
-/// 声像 → (左, 右) 增益。
-///
-/// 用**线性 balance**：居中 = 单位增益，向一侧偏则衰减另一侧（±1 时该侧为 0）。
-///
-/// 刻意**不用**等功率（`sqrt((1∓pan)/2)`）：引擎内部恒为立体声，等功率律会让「推子归零、
-/// 声像居中」的信号凭空掉 3 dB；轨道与 master 各套一次就是 **−6 dB**——导入一段满幅素材
-/// 会明显变轻。线性 balance 保证「0 dB 推子 + 居中声像 + 居中 master」= 单位增益。
-fn pan_gains(pan: f32) -> (f32, f32) {
+/// 声像 → (左, 右) 增益（按指定声像律计算）。
+fn pan_gains(pan: f32, law: crate::model::PanLaw) -> (f32, f32) {
     let pan = MixerChannel::normalize_pan(pan);
-    ((1.0 - pan).clamp(0.0, 1.0), (1.0 + pan).clamp(0.0, 1.0))
+    match law {
+        crate::model::PanLaw::Linear => ((1.0 - pan).clamp(0.0, 1.0), (1.0 + pan).clamp(0.0, 1.0)),
+        crate::model::PanLaw::EqualPower3db => {
+            let theta = (pan + 1.0) * 0.5 * std::f32::consts::FRAC_PI_2;
+            (theta.cos(), theta.sin())
+        }
+        crate::model::PanLaw::EqualPower45db => {
+            let t = (pan + 1.0) * 0.5;
+            let theta = t * std::f32::consts::FRAC_PI_2;
+            (((1.0 - t) * theta.cos()).sqrt(), (t * theta.sin()).sqrt())
+        }
+        crate::model::PanLaw::EqualPower0db => {
+            let theta = (pan + 1.0) * 0.5 * std::f32::consts::FRAC_PI_2;
+            (
+                theta.cos() * std::f32::consts::SQRT_2,
+                theta.sin() * std::f32::consts::SQRT_2,
+            )
+        }
+    }
+}
+
+#[inline]
+fn smooth_gain_step(cur: f32, target: f32, coef: f32) -> f32 {
+    if (target - cur).abs() < 1e-6 {
+        target
+    } else {
+        cur + coef * (target - cur)
+    }
 }
 
 /// 每块最多送几个试听音。
@@ -472,6 +497,114 @@ fn mix_audio_clip(
     playback.cursor = cursor;
 }
 
+fn push_rpn_sequence(
+    out: &mut Vec<TimedMidiEvent>,
+    channel: u8,
+    msb: u8,
+    lsb: u8,
+    data_msb: u8,
+    data_lsb: Option<u8>,
+) {
+    let ch = channel & 0x0F;
+    out.push(TimedMidiEvent {
+        frame: 0,
+        channel: ch,
+        event: MidiEvent::ControlChange {
+            controller: 101,
+            value: msb,
+        },
+    });
+    out.push(TimedMidiEvent {
+        frame: 0,
+        channel: ch,
+        event: MidiEvent::ControlChange {
+            controller: 100,
+            value: lsb,
+        },
+    });
+    out.push(TimedMidiEvent {
+        frame: 0,
+        channel: ch,
+        event: MidiEvent::ControlChange {
+            controller: 6,
+            value: data_msb.min(127),
+        },
+    });
+    if let Some(d_lsb) = data_lsb {
+        out.push(TimedMidiEvent {
+            frame: 0,
+            channel: ch,
+            event: MidiEvent::ControlChange {
+                controller: 38,
+                value: d_lsb.min(127),
+            },
+        });
+    }
+    out.push(TimedMidiEvent {
+        frame: 0,
+        channel: ch,
+        event: MidiEvent::ControlChange {
+            controller: 101,
+            value: 127,
+        },
+    });
+    out.push(TimedMidiEvent {
+        frame: 0,
+        channel: ch,
+        event: MidiEvent::ControlChange {
+            controller: 100,
+            value: 127,
+        },
+    });
+}
+
+/// 实时安全的立体声定长延迟线（用于插件延迟补偿 PDC）。
+struct StereoDelayLine {
+    left: Vec<f32>,
+    right: Vec<f32>,
+    write: usize,
+    delay: usize,
+}
+
+impl StereoDelayLine {
+    fn new(delay: usize) -> Self {
+        if delay == 0 {
+            return Self {
+                left: Vec::new(),
+                right: Vec::new(),
+                write: 0,
+                delay: 0,
+            };
+        }
+        Self {
+            left: vec![0.0; delay],
+            right: vec![0.0; delay],
+            write: 0,
+            delay,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.left.fill(0.0);
+        self.right.fill(0.0);
+        self.write = 0;
+    }
+
+    #[inline]
+    fn process_sample(&mut self, l: f32, r: f32) -> (f32, f32) {
+        if self.delay == 0 {
+            return (l, r);
+        }
+        let idx = self.write;
+        let out_l = self.left[idx];
+        let out_r = self.right[idx];
+        self.left[idx] = l;
+        self.right[idx] = r;
+        self.write = if idx + 1 >= self.delay { 0 } else { idx + 1 };
+        (out_l, out_r)
+    }
+}
+
 struct TrackVoice {
     track_id: crate::model::TrackId,
     /// 乐器。轨道没挂乐器（或插件缺失）时为空——该轨只剩音频片段，仍然要出声。
@@ -486,6 +619,8 @@ struct TrackVoice {
     lanes: Vec<ScheduledLane>,
     /// 发送（目标为轨道下标；可实时更新）。
     sends: Vec<ScheduledSend>,
+    /// 子混音输出目标（轨道下标）；`None` = 直接送 Master 总输出。
+    output: Option<usize>,
     /// 混音参数（可实时更新，不必重建事件表）。
     gain_db: f32,
     pan: f32,
@@ -495,12 +630,19 @@ struct TrackVoice {
     audible: bool,
     left_gain: f32,
     right_gain: f32,
+    cur_left_gain: f32,
+    cur_right_gain: f32,
     /// seek / 静音后需要在本块开头补一条「弯音归零」，避免旧弯音残留。
     pitch_dirty: bool,
-    /// 每条 CC 上一次发出的值（-1 = 尚未发过）：避免每块重复送同一个值。
+    /// 首块或 reset 后需在音符前下发 RPN 0,6 (MPE MCM) 与 RPN 0,0 (弯音范围)。
+    midi_init_dirty: bool,
+    /// 轨道的弯音范围（半音）与可选 MPE 配置。
+    pitch_bend_range: f32,
+    mpe: Option<crate::model::MpeConfig>,
+    /// 每条（通道 0..15，CC 0..127）上一次发出的值（-1 = 尚未发过）：避免每块重复送同一个值。
     ///
     /// 插件被 `reset()`（seek / 静音）后要清回 -1，否则恢复播放时 CC 状态会丢。
-    cc_last: [i16; 128],
+    cc_last: [[i16; 128]; 16],
     /// 每条通道上一次发出的压力值（-1 = 尚未发过）。
     at_last: [i16; 16],
     /// 插件是否能接收通道触后；不支持时 `at:` 车道直接跳过。
@@ -511,6 +653,14 @@ struct TrackVoice {
     effect_key_buf: Vec<Option<usize>>,
     /// 本轨在电平表里的槽位（= 工程轨道序号）。
     meter_slot: usize,
+    /// PDC 输出延迟线（使本轨到达目标总线/Master 的累积延迟与并联路径对齐）。
+    pdc_out: StereoDelayLine,
+    /// 每个 send 对应的 PDC 延迟线（与 `sends` 一一对应）。
+    send_pdc: Vec<StereoDelayLine>,
+    /// 仅作为侧链触发源（跳过发送到非侧链总线与电平表）。
+    sidechain_only: bool,
+    /// 本轨输出不写入 `out` / 非侧链 `bus_in`（当 `sidechain_only` 且下游不是 `sidechain_only` 时为 true）。
+    suppress_output: bool,
 }
 
 /// 实时安全的逐块播放器：构造后 `process_block` 不再分配内存。
@@ -542,6 +692,10 @@ pub struct Player {
     master_pan: f32,
     master_left: f32,
     master_right: f32,
+    cur_master_left: f32,
+    cur_master_right: f32,
+    pan_law: crate::model::PanLaw,
+    gain_smooth_coef: f32,
     scratch_left: Vec<f32>,
     scratch_right: Vec<f32>,
     scratch_events: Vec<TimedMidiEvent>,
@@ -571,6 +725,8 @@ pub struct Player {
     key_bufs: Vec<[Vec<f32>; 2]>,
     /// 每条键缓冲的来源轨道下标（与 `key_bufs` 一一对应）。
     key_sources: Vec<usize>,
+    /// 每条键缓冲对应的 PDC 延迟线（使侧链信号与目标效果器的主信号对齐）。
+    key_pdc: Vec<StereoDelayLine>,
     /// 独奏传播用的临时位图（预分配，避免音频线程分配）。
     solo_mask: Vec<bool>,
 }
@@ -632,6 +788,8 @@ impl Player {
         let tempo_points = schedule.tempo_points.clone();
         let end_frame = schedule.end_frame;
         let master = schedule.master;
+        let pan_law = schedule.pan_law;
+        let gain_smooth_coef = (1.0 - (-1.0 / (0.002 * sample_rate.max(1.0))).exp()) as f32;
         let tempo_map = schedule.tempo_map.clone();
         // 处理顺序：由调度表给出；万一不是完整排列，退回顺序处理（绝不让某轨被漏掉）。
         let order: Vec<usize> = if schedule.order.len() == schedule.tracks.len() {
@@ -659,7 +817,7 @@ impl Player {
                     .filter(|lane| {
                         matches!(
                             lane.param,
-                            LaneTarget::ControlChange(_) | LaneTarget::ChannelPressure(_)
+                            LaneTarget::ControlChange { .. } | LaneTarget::ChannelPressure(_)
                         )
                     })
                     .count()
@@ -670,6 +828,7 @@ impl Player {
         // 侧链键缓冲：一边遍历轨道一边分配（控制侧，允许分配），下标与 `key_sources` 对齐。
         let mut key_bufs: Vec<[Vec<f32>; 2]> = Vec::new();
         let mut key_sources: Vec<usize> = Vec::new();
+        let mut key_dest_track: Vec<Option<usize>> = Vec::new();
         for st in &schedule.tracks {
             // 乐器是**可选**的：没挂乐器（或插件缺失）的轨道仍然存在，只为它的音频片段出声。
             let instrument = st.instrument.as_ref();
@@ -784,6 +943,7 @@ impl Player {
                     Some(source) if fx.sidechain_channels() > 0 => {
                         key_bufs.push([vec![0.0; max_block], vec![0.0; max_block]]);
                         key_sources.push(source);
+                        key_dest_track.push(Some(tracks.len()));
                         effect_key_buf.push(Some(key_bufs.len() - 1));
                     }
                     _ => effect_key_buf.push(None),
@@ -816,7 +976,7 @@ impl Player {
                     }
                     LaneTarget::GainDb
                     | LaneTarget::Pan
-                    | LaneTarget::ControlChange(_)
+                    | LaneTarget::ControlChange { .. }
                     | LaneTarget::ChannelPressure(_) => {}
                 }
             }
@@ -829,6 +989,7 @@ impl Player {
                 audio,
                 lanes,
                 sends: st.sends.clone(),
+                output: st.output,
                 gain_db: st.mixer.gain_db,
                 pan: st.mixer.pan,
                 mute: st.mixer.mute,
@@ -837,13 +998,25 @@ impl Player {
                 audible: false,
                 left_gain: 0.0,
                 right_gain: 0.0,
+                cur_left_gain: 0.0,
+                cur_right_gain: 0.0,
                 pitch_dirty: false,
-                cc_last: [-1; 128],
+                midi_init_dirty: true,
+                pitch_bend_range: st.pitch_bend_range,
+                mpe: st.mpe,
+                cc_last: [[-1; 128]; 16],
                 at_last: [-1; 16],
                 supports_channel_pressure: capabilities.channel_pressure,
                 effect_enabled,
                 effect_key_buf,
                 meter_slot: tracks.len(),
+                pdc_out: StereoDelayLine::new(0),
+                send_pdc: Vec::new(),
+                sidechain_only: st.sidechain_only,
+                suppress_output: st.sidechain_only
+                    && !st
+                        .output
+                        .is_some_and(|dst| schedule.tracks.get(dst).is_some_and(|t| t.sidechain_only)),
             });
         }
         // 主总线插入链：用 `TrackId(0)` 作为「没有轨道」的哨兵（轨道 id 从 1 起），
@@ -897,12 +1070,67 @@ impl Player {
                 Some(source) if fx.sidechain_channels() > 0 => {
                     key_bufs.push([vec![0.0; max_block], vec![0.0; max_block]]);
                     key_sources.push(source);
+                    key_dest_track.push(None);
                     master_key_buf.push(Some(key_bufs.len() - 1));
                 }
                 _ => master_key_buf.push(None),
             }
         }
         let track_count = tracks.len();
+        // 计算各轨的插件处理延迟，并在有向无环路由图上按拓扑序传播以对齐所有并联路径（PDC）。
+        let mut own_lat = vec![0usize; track_count];
+        for (i, t) in tracks.iter().enumerate() {
+            let inst_lat = t.plugin.as_ref().map_or(0, |p| p.latency_samples());
+            let fx_lat: usize = t
+                .effects
+                .iter()
+                .enumerate()
+                .map(|(fi, fx)| {
+                    if t.effect_enabled.get(fi).copied().unwrap_or(true) {
+                        fx.latency_samples()
+                    } else {
+                        0
+                    }
+                })
+                .sum();
+            own_lat[i] = inst_lat.saturating_add(fx_lat);
+        }
+        let mut bus_arrival = vec![0usize; track_count];
+        let mut cum_out = vec![0usize; track_count];
+        let mut master_arrival = 0usize;
+        for &idx in &order {
+            cum_out[idx] = bus_arrival[idx].saturating_add(own_lat[idx]);
+            if let Some(dst) = tracks[idx].output {
+                bus_arrival[dst] = bus_arrival[dst].max(cum_out[idx]);
+            } else {
+                master_arrival = master_arrival.max(cum_out[idx]);
+            }
+            for s in &tracks[idx].sends {
+                bus_arrival[s.target_index] = bus_arrival[s.target_index].max(cum_out[idx]);
+            }
+        }
+        for (idx, track) in tracks.iter_mut().enumerate() {
+            let dst_arrival = track
+                .output
+                .map(|dst| bus_arrival[dst])
+                .unwrap_or(master_arrival);
+            track.pdc_out = StereoDelayLine::new(dst_arrival.saturating_sub(cum_out[idx]));
+            track.send_pdc = track
+                .sends
+                .iter()
+                .map(|s| StereoDelayLine::new(bus_arrival[s.target_index].saturating_sub(cum_out[idx])))
+                .collect();
+        }
+        let mut key_pdc = Vec::with_capacity(key_bufs.len());
+        for (buf, source) in key_sources.iter().enumerate() {
+            let target_arrival = key_dest_track[buf]
+                .map(|dst| bus_arrival[dst])
+                .unwrap_or(master_arrival);
+            key_pdc.push(StereoDelayLine::new(
+                target_arrival.saturating_sub(cum_out[*source]),
+            ));
+        }
+
         let mut player = Player {
             bus_in: vec![vec![0.0f32; max_block * 2]; tracks.len()],
             tracks,
@@ -922,11 +1150,15 @@ impl Player {
             master_pan: master.pan,
             master_left: 1.0,
             master_right: 1.0,
+            cur_master_left: 1.0,
+            cur_master_right: 1.0,
+            pan_law,
+            gain_smooth_coef,
             scratch_left: vec![0.0; max_block],
             scratch_right: vec![0.0; max_block],
             scratch_events: Vec::with_capacity(
-                // +16：seek / 静音后要给 16 条通道各补一条弯音归零。
-                max_track_events.max(64) + AUDITION_CAPACITY + max_cc_lanes + 16,
+                // +16：seek / 静音后要给 16 条通道各补一条弯音归零；+160：首块 RPN 0,6 / RPN 0,0（16 通道）。
+                max_track_events.max(64) + AUDITION_CAPACITY + max_cc_lanes + 16 + 160,
             ),
             audition: Vec::with_capacity(AUDITION_CAPACITY),
             yield_sink,
@@ -939,10 +1171,21 @@ impl Player {
             master_key_buf,
             key_bufs,
             key_sources,
+            key_pdc,
             solo_mask: vec![false; track_count],
         };
         player.refresh_mix();
+        player.snap_gain_smoothers();
         player
+    }
+
+    fn snap_gain_smoothers(&mut self) {
+        for track in self.tracks.iter_mut() {
+            track.cur_left_gain = track.left_gain;
+            track.cur_right_gain = track.right_gain;
+        }
+        self.cur_master_left = self.master_left;
+        self.cur_master_right = self.master_right;
     }
 
     /// 当前是否正在播放。
@@ -1019,8 +1262,13 @@ impl Player {
             }
             // 插件内部可能保留旧的弯音 / CC 状态；下一块开头补一条归零并重发 CC。
             track.pitch_dirty = true;
-            track.cc_last = [-1; 128];
+            track.midi_init_dirty = true;
+            track.cc_last = [[-1; 128]; 16];
             track.at_last = [-1; 16];
+            track.pdc_out.reset();
+            for d in track.send_pdc.iter_mut() {
+                d.reset();
+            }
             // 音频片段的游标同样要跟着播放头重算，否则定位后片段会错位。
             for playback in track.audio.iter_mut() {
                 playback.cursor = audio_cursor(&playback.clip, frame);
@@ -1029,6 +1277,10 @@ impl Player {
                 }
             }
         }
+        for d in self.key_pdc.iter_mut() {
+            d.reset();
+        }
+        self.snap_gain_smoothers();
     }
 
     /// 重新计算各轨的可听性与左右增益，并更新总输出。
@@ -1053,13 +1305,43 @@ impl Player {
                     self.solo_mask[index] = true;
                 }
             }
-            // 传递闭包：被独奏轨送去的总线也要响，否则 solo 时听不到混响 / 并行压缩。
-            // 轨道数很少（通常 < 32），固定点迭代足够；循环在构造期已被 `routing_order` 兜住。
+            // Pass 1（上游）：直接 solo 的是总线轨时，把它所有上游馈入轨（output 或 active send）也标亮。
+            // 必须在下游传播前跑完：否则 solo 子轨 → 标亮父总线 → 误反推父总线的其余子轨。
+            loop {
+                let mut changed = false;
+                for index in 0..self.tracks.len() {
+                    if self.solo_mask[index] {
+                        continue;
+                    }
+                    let feeds_soloed_output = self.tracks[index]
+                        .output
+                        .is_some_and(|dst| self.solo_mask.get(dst).copied().unwrap_or(false));
+                    let feeds_soloed_send = self.tracks[index].sends.iter().any(|s| {
+                        !s.mute && self.solo_mask.get(s.target_index).copied().unwrap_or(false)
+                    });
+                    if feeds_soloed_output || feeds_soloed_send {
+                        self.solo_mask[index] = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            // Pass 2（下游）：被独奏轨送去的总线 / output 目标也要响，否则 solo 时听不到混响或子混音母线。
             loop {
                 let mut changed = false;
                 for index in 0..self.tracks.len() {
                     if !self.solo_mask[index] {
                         continue;
+                    }
+                    if let Some(out_idx) = self.tracks[index].output {
+                        if let Some(flag) = self.solo_mask.get_mut(out_idx) {
+                            if !*flag {
+                                *flag = true;
+                                changed = true;
+                            }
+                        }
                     }
                     for send in self.tracks[index].sends.iter() {
                         if let Some(flag) = self.solo_mask.get_mut(send.target_index) {
@@ -1083,8 +1365,13 @@ impl Player {
                     plugin.reset();
                 }
                 track.pitch_dirty = true;
-                track.cc_last = [-1; 128];
+                track.midi_init_dirty = true;
+                track.cc_last = [[-1; 128]; 16];
                 track.at_last = [-1; 16];
+                track.pdc_out.reset();
+                for d in track.send_pdc.iter_mut() {
+                    d.reset();
+                }
             }
             track.audible = want;
             // 自动化**覆盖**推子值（读取模式）：有曲线的参数以曲线为准。
@@ -1110,7 +1397,7 @@ impl Player {
                         LaneTarget::GainDb => mix_gain_db = MixerChannel::normalize_gain_db(value),
                         LaneTarget::Pan => mix_pan = MixerChannel::normalize_pan(value),
                         // CC / 通道压力是 MIDI 事件，不走混音计算；由 `process_block` 逐块送给乐器。
-                        LaneTarget::ControlChange(_) | LaneTarget::ChannelPressure(_) => {}
+                        LaneTarget::ControlChange { .. } | LaneTarget::ChannelPressure(_) => {}
                         LaneTarget::Instrument(param) => {
                             if let Some(p) = plugin.as_mut() {
                                 p.set_param(param, value);
@@ -1126,12 +1413,12 @@ impl Player {
                 (mix_gain_db, mix_pan)
             };
             let gain = db_to_linear(mix_gain_db);
-            let (l, r) = pan_gains(mix_pan);
+            let (l, r) = pan_gains(mix_pan, self.pan_law);
             track.left_gain = gain * l;
             track.right_gain = gain * r;
         }
         let master = db_to_linear(self.master_gain_db);
-        let (l, r) = pan_gains(self.master_pan);
+        let (l, r) = pan_gains(self.master_pan, self.pan_law);
         self.master_left = master * l;
         self.master_right = master * r;
     }
@@ -1152,8 +1439,16 @@ impl Player {
                 fx.reset();
             }
             track.pitch_dirty = true;
-            track.cc_last = [-1; 128];
+            track.midi_init_dirty = true;
+            track.cc_last = [[-1; 128]; 16];
             track.at_last = [-1; 16];
+            track.pdc_out.reset();
+            for d in track.send_pdc.iter_mut() {
+                d.reset();
+            }
+        }
+        for d in self.key_pdc.iter_mut() {
+            d.reset();
         }
         // 主总线插入链也要清：限幅器/压缩器的包络与延迟线不清，暂停后会继续出尾音。
         for fx in self.master_effects.iter_mut() {
@@ -1270,7 +1565,7 @@ impl Player {
                                 }
                                 LaneTarget::GainDb
                                 | LaneTarget::Pan
-                                | LaneTarget::ControlChange(_)
+                                | LaneTarget::ControlChange { .. }
                                 | LaneTarget::ChannelPressure(_) => {}
                             }
                         }
@@ -1292,7 +1587,7 @@ impl Player {
                                 }
                                 LaneTarget::GainDb
                                 | LaneTarget::Pan
-                                | LaneTarget::ControlChange(_)
+                                | LaneTarget::ControlChange { .. }
                                 | LaneTarget::ChannelPressure(_) => None,
                             };
                         }
@@ -1480,13 +1775,40 @@ impl Player {
             .map(|(_, bpm)| *bpm)
             .unwrap_or(self.tempo);
 
+        let (time_sig_num, time_sig_den) = self.tempo_map.meter_at(block_beats);
+        let (bar_number, bar_start_ppq) = self.tempo_map.bar_info_at(block_beats);
+        let (loop_start_ppq, loop_end_ppq) = if self.loop_end > self.loop_start {
+            (
+                self.tempo_map
+                    .seconds_to_beats(self.loop_start as f64 / self.sample_rate),
+                self.tempo_map
+                    .seconds_to_beats(self.loop_end as f64 / self.sample_rate),
+            )
+        } else {
+            (
+                0.0,
+                self.tempo_map
+                    .seconds_to_beats(self.end_frame as f64 / self.sample_rate),
+            )
+        };
+
         let ctx = ProcessContext {
             sample_rate: self.sample_rate,
             block_size: frames,
             tempo,
             playing,
+            time_sig_num,
+            time_sig_den,
+            ppq_position: block_beats,
+            bar_start_ppq,
+            bar_number,
+            sample_position: block_start as i64,
+            looping: self.looping,
+            loop_start_ppq,
+            loop_end_ppq,
         };
 
+        let gain_smooth_coef = self.gain_smooth_coef;
         let Player {
             tracks,
             bus_in,
@@ -1498,6 +1820,7 @@ impl Player {
             meter,
             key_bufs,
             key_sources,
+            key_pdc,
             master_effects,
             master_enabled,
             master_key_buf,
@@ -1528,6 +1851,32 @@ impl Player {
             // 即便本轨当前不可听，也要推进事件游标：否则解除静音时会把积压的历史
             // 音符一次性补发出去。停止时游标原地不动，恢复播放才不会跳音。
             scratch_events.clear();
+            // 首块或复位后在音符前自动下发 RPN 0,6（MPE MCM）与 RPN 0,0（弯音范围）。
+            if track.audible && track.midi_init_dirty {
+                track.midi_init_dirty = false;
+                if track.plugin.is_some() {
+                    let total_cents = (track.pitch_bend_range * 100.0)
+                        .round()
+                        .clamp(1.0, 4800.0) as u32;
+                    let semi = (total_cents / 100) as u8;
+                    let rem = (total_cents % 100) as u8;
+                    if let Some(mpe) = track.mpe {
+                        let (master_ch, members) = match mpe.zone {
+                            crate::model::MpeZone::Lower => (0u8, 1u8..=mpe.channels),
+                            crate::model::MpeZone::Upper => {
+                                (15u8, 15u8.saturating_sub(mpe.channels)..=14u8)
+                            }
+                        };
+                        push_rpn_sequence(scratch_events, master_ch, 0, 6, mpe.channels, None);
+                        push_rpn_sequence(scratch_events, master_ch, 0, 0, semi, Some(rem));
+                        for ch in members {
+                            push_rpn_sequence(scratch_events, ch, 0, 0, semi, Some(rem));
+                        }
+                    } else if (track.pitch_bend_range - 2.0).abs() > 0.01 {
+                        push_rpn_sequence(scratch_events, 0, 0, 0, semi, Some(rem));
+                    }
+                }
+            }
             // seek / 静音后补一条弯音归零：插件内部可能还停在上一次的弯音位置。
             // 不可听时先记着，等真正开始处理这一轨的那一块再发（否则事件被 continue 丢掉）。
             if track.audible && track.pitch_dirty {
@@ -1554,15 +1903,19 @@ impl Player {
                     }
                     let value = value.round().clamp(0.0, 127.0) as i16;
                     match &lane.param {
-                        LaneTarget::ControlChange(controller) => {
-                            let slot = &mut track.cc_last[*controller as usize];
+                        LaneTarget::ControlChange {
+                            channel,
+                            controller,
+                        } => {
+                            let ch = (*channel).min(15);
+                            let slot = &mut track.cc_last[ch as usize][*controller as usize];
                             if *slot == value {
                                 continue;
                             }
                             *slot = value;
                             scratch_events.push(TimedMidiEvent {
                                 frame: 0,
-                                channel: 0,
+                                channel: ch,
                                 event: MidiEvent::ControlChange {
                                     controller: *controller,
                                     value: value as u8,
@@ -1695,30 +2048,75 @@ impl Player {
                 }
             }
 
-            // 推子后的信号：进 master，并按发送**复制**一份到目标总线。
-            let gl = track.left_gain;
-            let gr = track.right_gain;
+            // 推子后的信号：经逐样本增益平滑与 PDC 对齐后送到指定子混音总线或 master，并按发送**复制**一份到目标总线。
+            let gl_target = track.left_gain;
+            let gr_target = track.right_gain;
+            let start_gl = track.cur_left_gain;
+            let start_gr = track.cur_right_gain;
+            let mut cur_gl = start_gl;
+            let mut cur_gr = start_gr;
             let mut peak_l = 0.0f32;
             let mut peak_r = 0.0f32;
-            for i in 0..frames {
-                let l = left[i] * gl;
-                let r = right[i] * gr;
-                out[i * 2] += l;
-                out[i * 2 + 1] += r;
-                peak_l = peak_l.max(l.abs());
-                peak_r = peak_r.max(r.abs());
-            }
-            for send in &track.sends {
-                if send.mute {
-                    continue;
+            if track.suppress_output {
+                for _ in 0..frames {
+                    cur_gl = smooth_gain_step(cur_gl, gl_target, gain_smooth_coef);
+                    cur_gr = smooth_gain_step(cur_gr, gr_target, gain_smooth_coef);
                 }
-                let gain = send.gain;
-                // 预推子取点在效果链之后、推子之前——推子拉到底也照样送。
-                let (sl, sr) = if send.pre { (1.0f32, 1.0f32) } else { (gl, gr) };
-                let dest = &mut bus_in[send.target_index][..stereo];
+            } else if let Some(target_idx) = track.output {
+                if bus_in[target_idx].len() < stereo {
+                    bus_in[target_idx].resize(stereo, 0.0);
+                }
+                let dest = &mut bus_in[target_idx][..stereo];
                 for i in 0..frames {
-                    dest[i * 2] += left[i] * sl * gain;
-                    dest[i * 2 + 1] += right[i] * sr * gain;
+                    cur_gl = smooth_gain_step(cur_gl, gl_target, gain_smooth_coef);
+                    cur_gr = smooth_gain_step(cur_gr, gr_target, gain_smooth_coef);
+                    let (dl, dr) = track.pdc_out.process_sample(left[i] * cur_gl, right[i] * cur_gr);
+                    dest[i * 2] += dl;
+                    dest[i * 2 + 1] += dr;
+                    peak_l = peak_l.max(dl.abs());
+                    peak_r = peak_r.max(dr.abs());
+                }
+            } else {
+                for i in 0..frames {
+                    cur_gl = smooth_gain_step(cur_gl, gl_target, gain_smooth_coef);
+                    cur_gr = smooth_gain_step(cur_gr, gr_target, gain_smooth_coef);
+                    let (dl, dr) = track.pdc_out.process_sample(left[i] * cur_gl, right[i] * cur_gr);
+                    out[i * 2] += dl;
+                    out[i * 2 + 1] += dr;
+                    peak_l = peak_l.max(dl.abs());
+                    peak_r = peak_r.max(dr.abs());
+                }
+            }
+            track.cur_left_gain = cur_gl;
+            track.cur_right_gain = cur_gr;
+            if !track.sidechain_only {
+                for (si, send) in track.sends.iter().enumerate() {
+                    if send.mute {
+                        continue;
+                    }
+                    let gain = send.gain;
+                    // 预推子取点在效果链之后、推子之前——推子拉到底也照样送。
+                    let mut s_gl = if send.pre { 1.0f32 } else { start_gl };
+                    let mut s_gr = if send.pre { 1.0f32 } else { start_gr };
+                    let (t_gl, t_gr) = if send.pre { (1.0f32, 1.0f32) } else { (gl_target, gr_target) };
+                    let dest = &mut bus_in[send.target_index][..stereo];
+                    let delay = track.send_pdc.get_mut(si);
+                    if let Some(delay) = delay {
+                        for i in 0..frames {
+                            s_gl = smooth_gain_step(s_gl, t_gl, gain_smooth_coef);
+                            s_gr = smooth_gain_step(s_gr, t_gr, gain_smooth_coef);
+                            let (dl, dr) = delay.process_sample(left[i] * s_gl * gain, right[i] * s_gr * gain);
+                            dest[i * 2] += dl;
+                            dest[i * 2 + 1] += dr;
+                        }
+                    } else {
+                        for i in 0..frames {
+                            s_gl = smooth_gain_step(s_gl, t_gl, gain_smooth_coef);
+                            s_gr = smooth_gain_step(s_gr, t_gr, gain_smooth_coef);
+                            dest[i * 2] += left[i] * s_gl * gain;
+                            dest[i * 2 + 1] += right[i] * s_gr * gain;
+                        }
+                    }
                 }
             }
             // 侧链键：把本轨的**推子后**信号复制给所有以本轨为源的键缓冲。
@@ -1726,18 +2124,34 @@ impl Player {
                 if *source != idx {
                     continue;
                 }
-                for i in 0..frames {
-                    key_bufs[buf][0][i] += left[i] * gl;
-                    key_bufs[buf][1][i] += right[i] * gr;
+                let mut k_gl = start_gl;
+                let mut k_gr = start_gr;
+                if let Some(delay) = key_pdc.get_mut(buf) {
+                    for i in 0..frames {
+                        k_gl = smooth_gain_step(k_gl, gl_target, gain_smooth_coef);
+                        k_gr = smooth_gain_step(k_gr, gr_target, gain_smooth_coef);
+                        let (dl, dr) = delay.process_sample(left[i] * k_gl, right[i] * k_gr);
+                        key_bufs[buf][0][i] += dl;
+                        key_bufs[buf][1][i] += dr;
+                    }
+                } else {
+                    for i in 0..frames {
+                        k_gl = smooth_gain_step(k_gl, gl_target, gain_smooth_coef);
+                        k_gr = smooth_gain_step(k_gr, gr_target, gain_smooth_coef);
+                        key_bufs[buf][0][i] += left[i] * k_gl;
+                        key_bufs[buf][1][i] += right[i] * k_gr;
+                    }
                 }
             }
             // 电平表：推子后、进 master 之前——表头显示的就是这条轨真正送出去的东西。
-            let gr_db = track
-                .effects
-                .iter()
-                .filter_map(|fx| fx.gain_reduction_db())
-                .fold(0.0f32, f32::max);
-            meter.publish_track(track.meter_slot, peak_l, peak_r, gr_db);
+            if !track.suppress_output {
+                let gr_db = track
+                    .effects
+                    .iter()
+                    .filter_map(|fx| fx.gain_reduction_db())
+                    .fold(0.0f32, f32::max);
+                meter.publish_track(track.meter_slot, peak_l, peak_r, gr_db);
+            }
         }
 
         // 主总线插入链：先反交错到 scratch，跑链，再交错回去乘推子。
@@ -1780,17 +2194,23 @@ impl Player {
             }
         }
 
-        // 总输出在「所有轨道混合之后」施加。
-        let ml = self.master_left;
-        let mr = self.master_right;
+        // 总输出在「所有轨道混合之后」施加（逐样本平滑）。
+        let ml_target = self.master_left;
+        let mr_target = self.master_right;
+        let mut ml = self.cur_master_left;
+        let mut mr = self.cur_master_right;
         let mut master_peak_l = 0.0f32;
         let mut master_peak_r = 0.0f32;
         for frame in out.chunks_exact_mut(2) {
+            ml = smooth_gain_step(ml, ml_target, gain_smooth_coef);
+            mr = smooth_gain_step(mr, mr_target, gain_smooth_coef);
             frame[0] *= ml;
             frame[1] *= mr;
             master_peak_l = master_peak_l.max(frame[0].abs());
             master_peak_r = master_peak_r.max(frame[1].abs());
         }
+        self.cur_master_left = ml;
+        self.cur_master_right = mr;
         let master_gr = master_effects
             .iter()
             .filter_map(|fx| fx.gain_reduction_db())
@@ -1867,14 +2287,7 @@ mod tests {
             }
         }
         fn params(&self) -> Vec<ParamInfo> {
-            vec![ParamInfo {
-                id: ParamId("level".into()),
-                name: "Level".into(),
-                min: 0.0,
-                max: 1.0,
-                default: 0.0,
-                automatable: true,
-            }]
+            vec![ParamInfo::basic("level", "Level", 0.0, 1.0, 0.0, true)]
         }
         fn get_param(&self, _id: &ParamId) -> Option<f32> {
             Some(self.level)
@@ -2009,6 +2422,7 @@ mod tests {
         p.transport.tempo = 120.0;
         p.tracks.push(Track {
             meta: None,
+            output: None,
             id: TrackId(1),
             name: "Lead".into(),
             instrument: Some(PluginInstance {
@@ -3010,6 +3424,7 @@ mod tests {
         let mut p = project();
         p.tracks.push(Track {
             meta: None,
+            output: None,
             id: TrackId(2),
             name: "Bass".into(),
             instrument: Some(PluginInstance {
@@ -3143,6 +3558,7 @@ mod tests {
     fn tone_track(id: u64, name: &str, state: u8) -> Track {
         Track {
             meta: None,
+            output: None,
             id: TrackId(id),
             name: name.into(),
             instrument: Some(PluginInstance {
@@ -3365,6 +3781,9 @@ mod tests {
                 value: -60.0,
             }],
         });
+        for _ in 0..2 {
+            player.process_block(&mut out, 512);
+        }
         player.process_block(&mut out, 512);
         assert!(
             peak(&out) < 0.01,
@@ -3378,6 +3797,9 @@ mod tests {
             target: LaneTarget::GainDb,
             points: vec![],
         });
+        for _ in 0..2 {
+            player.process_block(&mut out, 512);
+        }
         player.process_block(&mut out, 512);
         assert!(
             peak(&out) > 0.9,
@@ -3400,6 +3822,7 @@ mod tests {
         p.transport.tempo = 120.0;
         p.tracks.push(Track {
             meta: None,
+            output: None,
             id: TrackId(1),
             name: "T".into(),
             instrument: Some(PluginInstance {
@@ -3498,6 +3921,7 @@ mod tests {
         p.transport.tempo = 120.0;
         p.tracks.push(Track {
             meta: None,
+            output: None,
             id: TrackId(1),
             name: "T".into(),
             instrument: Some(PluginInstance {
@@ -3705,7 +4129,7 @@ mod tests {
                 start_frame: 0,
                 end_frame: 20,
                 start_beat: 0.0,
-                expr,
+                expr: expr.clone(),
             },
             PitchSpan {
                 note: 64,
@@ -3993,6 +4417,7 @@ mod tests {
         // 推子仍然作用在插入之后（推子 -6 dB → 再减半）。
         player.apply_command(TransportCommand::SetMasterGain { gain_db: -6.0 });
         player.process_block(&mut out, 512);
+        player.process_block(&mut out, 512);
         assert!(peak(&out) < 0.3, "推子在插入之后：{}", peak(&out));
     }
 
@@ -4118,5 +4543,482 @@ mod tests {
         }
         let gr = bank.read_track(1).gr_db;
         assert!(gr < 1.0, "键静音后应当放开（GR {gr}）");
+    }
+
+    #[test]
+    fn emits_frame_zero_mpe_mcm_and_rpn_pitch_bend_range_before_note_on() {
+        use std::sync::{Arc, Mutex};
+
+        struct Recorder(Arc<Mutex<Vec<TimedMidiEvent>>>);
+        impl Plugin for Recorder {
+            fn descriptor(&self) -> PluginDescriptor {
+                PluginDescriptor {
+                    id: "test.rec".into(),
+                    name: "Recorder".into(),
+                    kind: PluginKind::Instrument,
+                    io: IoLayout {
+                        inputs: 0,
+                        outputs: 2,
+                    },
+                    capabilities: ai_daw_plugin_api::PluginCapabilities {
+                        midi_input: true,
+                        ..ai_daw_plugin_api::PluginCapabilities::default()
+                    },
+                }
+            }
+            fn params(&self) -> Vec<ParamInfo> {
+                Vec::new()
+            }
+            fn get_param(&self, _: &ParamId) -> Option<f32> {
+                None
+            }
+            fn set_param(&mut self, _: &ParamId, _: f32) {}
+            fn prepare(&mut self, _: f64, _: usize) {}
+            fn reset(&mut self) {}
+            fn process(
+                &mut self,
+                _: &ProcessContext,
+                audio: &mut [&mut [f32]],
+                events: &[TimedMidiEvent],
+            ) {
+                for ch in audio.iter_mut() {
+                    ch.fill(0.0);
+                }
+                self.0.lock().unwrap().extend_from_slice(events);
+            }
+            fn save_state(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn load_state(&mut self, _: &[u8]) -> Result<(), ai_daw_plugin_api::PluginError> {
+                Ok(())
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&log);
+        let mut registry = PluginRegistry::new();
+        registry.register("test.rec", move |_, _| Box::new(Recorder(Arc::clone(&sink))));
+
+        let mut p = project();
+        p.tracks[0].instrument = Some(PluginInstance::new("test.rec"));
+        p.tracks[0].meta = Some(crate::model::TrackMeta {
+            pitch_bend_range: Some(48.0),
+            mpe: Some(crate::model::MpeConfig {
+                channels: 2,
+                zone: crate::model::MpeZone::Lower,
+            }),
+            ..Default::default()
+        });
+        p.tracks[0].clips[0].notes.push(crate::model::Note {
+            id: 1,
+            channel: None,
+            pressure: None,
+            pitch: 60,
+            start: 0.0,
+            duration: 1.0,
+            velocity: 100,
+            volume: 127,
+            offset: 0.0,
+            legato: false,
+            expr: crate::model::PitchExpression::NONE,
+            lyric: None,
+        });
+
+        let schedule = ScheduledEvents::from_project(&p, 48_000.0);
+        assert_eq!(schedule.tracks[0].pitch_bend_range, 48.0);
+        let mut player = Player::new(schedule, &registry, 48_000.0, 256);
+        player.apply_command(TransportCommand::Play);
+        let mut out = vec![0.0f32; 512];
+        player.process_block(&mut out, 256);
+
+        let captured = log.lock().unwrap();
+        let note_idx = captured
+            .iter()
+            .position(|e| matches!(e.event, MidiEvent::NoteOn { .. }))
+            .expect("NoteOn must be emitted");
+        // RPN 0,6 on master channel 0 with DataEntry MSB = 2
+        assert!(captured[..note_idx].iter().any(|e| {
+            e.frame == 0
+                && e.channel == 0
+                && matches!(
+                    e.event,
+                    MidiEvent::ControlChange {
+                        controller: 100,
+                        value: 6
+                    }
+                )
+        }));
+        assert!(captured[..note_idx].iter().any(|e| {
+            e.frame == 0
+                && e.channel == 0
+                && matches!(
+                    e.event,
+                    MidiEvent::ControlChange {
+                        controller: 6,
+                        value: 2
+                    }
+                )
+        }));
+        // RPN 0,0 = 48 st on member channels 1 and 2 before NoteOn
+        for member in [1u8, 2u8] {
+            assert!(captured[..note_idx].iter().any(|e| {
+                e.frame == 0
+                    && e.channel == member
+                    && matches!(
+                        e.event,
+                        MidiEvent::ControlChange {
+                            controller: 6,
+                            value: 48
+                        }
+                    )
+            }));
+        }
+    }
+
+    #[test]
+    fn subgroup_output_minus_inf_silence_and_upstream_downstream_solo() {
+        struct ConstTone(f32);
+        impl Plugin for ConstTone {
+            fn descriptor(&self) -> PluginDescriptor {
+                PluginDescriptor {
+                    id: "test.const".into(),
+                    name: "Const".into(),
+                    kind: PluginKind::Instrument,
+                    io: IoLayout {
+                        inputs: 0,
+                        outputs: 2,
+                    },
+                    capabilities: ai_daw_plugin_api::PluginCapabilities::default(),
+                }
+            }
+            fn params(&self) -> Vec<ParamInfo> {
+                Vec::new()
+            }
+            fn get_param(&self, _: &ParamId) -> Option<f32> {
+                None
+            }
+            fn set_param(&mut self, _: &ParamId, _: f32) {}
+            fn prepare(&mut self, _: f64, _: usize) {}
+            fn reset(&mut self) {}
+            fn process(
+                &mut self,
+                _: &ProcessContext,
+                audio: &mut [&mut [f32]],
+                _: &[TimedMidiEvent],
+            ) {
+                for ch in audio.iter_mut() {
+                    ch.fill(self.0);
+                }
+            }
+            fn save_state(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn load_state(&mut self, _: &[u8]) -> Result<(), ai_daw_plugin_api::PluginError> {
+                Ok(())
+            }
+        }
+
+        let mut registry = PluginRegistry::new();
+        registry.register("test.c1", |_, _| Box::new(ConstTone(0.25)));
+        registry.register("test.c2", |_, _| Box::new(ConstTone(0.5)));
+
+        let mut p = Project::new("bus");
+        p.transport.tempo = 120.0;
+        let mk_track = |id: u64, name: &str, inst: Option<&str>, output: Option<TrackId>| Track {
+            meta: None,
+            output,
+            id: TrackId(id),
+            name: name.into(),
+            instrument: inst.map(PluginInstance::new),
+            effects: vec![],
+            clips: vec![],
+            mixer: Default::default(),
+            sends: vec![],
+            automation: vec![],
+        };
+        // Track 1 (0.25) & Track 2 (0.5) -> Track 3 (Bus at -6 dB approx? keep 0 dB then mute)
+        p.tracks.push(mk_track(1, "C1", Some("test.c1"), Some(TrackId(3))));
+        p.tracks.push(mk_track(2, "C2", Some("test.c2"), Some(TrackId(3))));
+        p.tracks.push(mk_track(3, "Bus", None, None));
+
+        // 1) Normal mix sums C1 + C2 through Bus -> 0.75
+        let schedule = ScheduledEvents::from_project(&p, 48_000.0);
+        let mut player = Player::new(schedule, &registry, 48_000.0, 64);
+        player.apply_command(TransportCommand::Play);
+        let mut out = vec![0.0f32; 128];
+        player.process_block(&mut out, 64);
+        assert!((out[0] - 0.75).abs() < 1e-5, "got {}", out[0]);
+
+        // 2) Bus fader at MIN_GAIN_DB (-inf floor) => strict 0.0 after ~2ms smoother settles
+        player.apply_command(TransportCommand::SetTrackMix {
+            track: TrackId(3),
+            gain_db: MixerChannel::MIN_GAIN_DB,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+        });
+        for _ in 0..30 {
+            player.process_block(&mut out, 64);
+        }
+        assert_eq!(out[0], 0.0, "MIN_GAIN_DB must be strict 0.0");
+
+        // Restore bus fader and test Solo Child 1 => Bus stays alive, Child 2 muted => 0.25
+        player.apply_command(TransportCommand::SetTrackMix {
+            track: TrackId(3),
+            gain_db: 0.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+        });
+        player.apply_command(TransportCommand::SetTrackMix {
+            track: TrackId(1),
+            gain_db: 0.0,
+            pan: 0.0,
+            mute: false,
+            solo: true,
+        });
+        for _ in 0..30 {
+            player.process_block(&mut out, 64);
+        }
+        assert!((out[0] - 0.25).abs() < 1e-5, "solo C1 got {}", out[0]);
+
+        // Unsolo C1, Solo Bus 3 => upstream feeders C1 + C2 stay alive => 0.75
+        player.apply_command(TransportCommand::SetTrackMix {
+            track: TrackId(1),
+            gain_db: 0.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+        });
+        player.apply_command(TransportCommand::SetTrackMix {
+            track: TrackId(3),
+            gain_db: 0.0,
+            pan: 0.0,
+            mute: false,
+            solo: true,
+        });
+        for _ in 0..30 {
+            player.process_block(&mut out, 64);
+        }
+        assert!((out[0] - 0.75).abs() < 1e-5, "solo Bus got {}", out[0]);
+    }
+
+    #[test]
+    fn pdc_aligns_parallel_tracks_with_latent_effect() {
+        struct Impulse;
+        impl Plugin for Impulse {
+            fn descriptor(&self) -> PluginDescriptor {
+                PluginDescriptor {
+                    id: "test.impulse".into(),
+                    name: "Impulse".into(),
+                    kind: PluginKind::Instrument,
+                    io: IoLayout {
+                        inputs: 0,
+                        outputs: 2,
+                    },
+                    capabilities: ai_daw_plugin_api::PluginCapabilities::default(),
+                }
+            }
+            fn params(&self) -> Vec<ParamInfo> {
+                Vec::new()
+            }
+            fn get_param(&self, _: &ParamId) -> Option<f32> {
+                None
+            }
+            fn set_param(&mut self, _: &ParamId, _: f32) {}
+            fn prepare(&mut self, _: f64, _: usize) {}
+            fn reset(&mut self) {}
+            fn process(
+                &mut self,
+                ctx: &ProcessContext,
+                audio: &mut [&mut [f32]],
+                _: &[TimedMidiEvent],
+            ) {
+                for ch in audio.iter_mut() {
+                    ch.fill(0.0);
+                    if ctx.sample_position == 0 {
+                        ch[0] = 0.5;
+                    }
+                }
+            }
+            fn save_state(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn load_state(&mut self, _: &[u8]) -> Result<(), ai_daw_plugin_api::PluginError> {
+                Ok(())
+            }
+        }
+
+        struct LatentDelay(StereoDelayLine);
+        impl Plugin for LatentDelay {
+            fn descriptor(&self) -> PluginDescriptor {
+                PluginDescriptor {
+                    id: "test.latent".into(),
+                    name: "Latent".into(),
+                    kind: PluginKind::Effect,
+                    io: IoLayout {
+                        inputs: 2,
+                        outputs: 2,
+                    },
+                    capabilities: ai_daw_plugin_api::PluginCapabilities::default(),
+                }
+            }
+            fn params(&self) -> Vec<ParamInfo> {
+                Vec::new()
+            }
+            fn get_param(&self, _: &ParamId) -> Option<f32> {
+                None
+            }
+            fn set_param(&mut self, _: &ParamId, _: f32) {}
+            fn prepare(&mut self, _: f64, _: usize) {
+                self.0 = StereoDelayLine::new(16);
+            }
+            fn reset(&mut self) {
+                self.0.reset();
+            }
+            fn latency_samples(&self) -> usize {
+                16
+            }
+            fn process(
+                &mut self,
+                _: &ProcessContext,
+                audio: &mut [&mut [f32]],
+                _: &[TimedMidiEvent],
+            ) {
+                let (l, r) = audio.split_at_mut(1);
+                for (sl, sr) in l[0].iter_mut().zip(r[0].iter_mut()) {
+                    let (dl, dr) = self.0.process_sample(*sl, *sr);
+                    *sl = dl;
+                    *sr = dr;
+                }
+            }
+            fn save_state(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn load_state(&mut self, _: &[u8]) -> Result<(), ai_daw_plugin_api::PluginError> {
+                Ok(())
+            }
+        }
+
+        let mut registry = PluginRegistry::new();
+        registry.register("test.imp", |_, _| Box::new(Impulse));
+        registry.register("test.latent", |_, _| Box::new(LatentDelay(StereoDelayLine::new(16))));
+
+        let mut p = Project::new("pdc");
+        p.transport.tempo = 120.0;
+        let mk_track = |id: u64, effects: Vec<PluginInstance>| Track {
+            meta: None,
+            output: None,
+            id: TrackId(id),
+            name: format!("T{id}"),
+            instrument: Some(PluginInstance::new("test.imp")),
+            effects,
+            clips: vec![],
+            mixer: Default::default(),
+            sends: vec![],
+            automation: vec![],
+        };
+        p.tracks
+            .push(mk_track(1, vec![PluginInstance::new("test.latent")]));
+        p.tracks.push(mk_track(2, vec![]));
+
+        let schedule = ScheduledEvents::from_project(&p, 48_000.0);
+        let mut player = Player::new(schedule, &registry, 48_000.0, 64);
+        player.apply_command(TransportCommand::Play);
+        let mut out = vec![0.0f32; 128];
+        player.process_block(&mut out, 64);
+
+        // Both impulses must land on sample frame 16 (sum = 1.0), with zero before or after!
+        assert!((out[16 * 2] - 1.0).abs() < 1e-5, "frame 16 got {}", out[16 * 2]);
+        assert_eq!(out[0], 0.0, "frame 0 must be zero thanks to PDC");
+    }
+
+    #[test]
+    fn pan_laws_and_per_sample_gain_smoothing_work() {
+        use crate::model::PanLaw;
+
+        assert_eq!(pan_gains(0.0, PanLaw::Linear), (1.0, 1.0));
+        let (l3, r3) = pan_gains(0.0, PanLaw::EqualPower3db);
+        assert!((l3 - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+        assert!((r3 - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+        let (l45, _) = pan_gains(0.0, PanLaw::EqualPower45db);
+        assert!((l45 - (0.5 * std::f32::consts::FRAC_1_SQRT_2).sqrt()).abs() < 1e-5);
+        let (l0, _) = pan_gains(0.0, PanLaw::EqualPower0db);
+        assert!((l0 - 1.0).abs() < 1e-5);
+
+        struct Unity;
+        impl Plugin for Unity {
+            fn descriptor(&self) -> PluginDescriptor {
+                PluginDescriptor {
+                    id: "test.unity".into(),
+                    name: "Unity".into(),
+                    kind: PluginKind::Instrument,
+                    io: IoLayout {
+                        inputs: 0,
+                        outputs: 2,
+                    },
+                    capabilities: ai_daw_plugin_api::PluginCapabilities::default(),
+                }
+            }
+            fn params(&self) -> Vec<ParamInfo> {
+                Vec::new()
+            }
+            fn get_param(&self, _: &ParamId) -> Option<f32> {
+                None
+            }
+            fn set_param(&mut self, _: &ParamId, _: f32) {}
+            fn prepare(&mut self, _: f64, _: usize) {}
+            fn reset(&mut self) {}
+            fn process(
+                &mut self,
+                _: &ProcessContext,
+                audio: &mut [&mut [f32]],
+                _: &[TimedMidiEvent],
+            ) {
+                for ch in audio.iter_mut() {
+                    ch.fill(1.0);
+                }
+            }
+            fn save_state(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn load_state(&mut self, _: &[u8]) -> Result<(), ai_daw_plugin_api::PluginError> {
+                Ok(())
+            }
+        }
+
+        let mut registry = PluginRegistry::new();
+        registry.register("test.unity", |_, _| Box::new(Unity));
+        let mut p = Project::new("smooth");
+        p.transport.tempo = 120.0;
+        p.tracks.push(Track {
+            meta: None,
+            output: None,
+            id: TrackId(1),
+            name: "T".into(),
+            instrument: Some(PluginInstance::new("test.unity")),
+            effects: vec![],
+            clips: vec![],
+            mixer: MixerChannel {
+                gain_db: MixerChannel::MIN_GAIN_DB,
+                ..Default::default()
+            },
+            sends: vec![],
+            automation: vec![],
+        });
+        let mut player = Player::new(ScheduledEvents::from_project(&p, 48_000.0), &registry, 48_000.0, 256);
+        player.apply_command(TransportCommand::Play);
+        // Jump from -inf (0.0) to 0 dB (1.0) mid-playback without seek: must ramp gradually, not jump to 1.0 on frame 0
+        player.apply_command(TransportCommand::SetTrackMix {
+            track: TrackId(1),
+            gain_db: 0.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+        });
+        let mut out = vec![0.0f32; 512];
+        player.process_block(&mut out, 256);
+        assert!(out[0] < 0.05 && out[0] > 0.0, "sample 0 should ramp smoothly, got {}", out[0]);
+        assert!(out[255 * 2] > 0.9, "end of 256-sample (~5.3ms) block should be near unity, got {}", out[255 * 2]);
     }
 }

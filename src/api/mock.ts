@@ -1295,6 +1295,15 @@ function normalizeExpr(expr?: PitchExpression): PitchExpression | undefined {
     if (delay) out.vibrato_delay = delay;
     if (fade) out.vibrato_fade = fade;
   }
+  if (expr.points && expr.points.length > 0) {
+    out.points = expr.points
+      .slice(0, 256)
+      .map((p) => ({
+        beat: Math.max(0, Math.min(256, num(p.beat))),
+        cents: Math.round(cents(p.cents)),
+      }))
+      .sort((a, b) => a.beat - b.beat);
+  }
   return Object.keys(out).length > 0 ? out : undefined;
 }
 

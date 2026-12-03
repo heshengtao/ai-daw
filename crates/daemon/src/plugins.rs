@@ -25,6 +25,7 @@ pub type LoadWarnings = Arc<Mutex<Vec<String>>>;
 pub struct LoadedPlugin {
     pub params: Vec<ai_daw_plugin_api::ParamInfo>,
     pub descriptor: ai_daw_plugin_api::PluginDescriptor,
+    pub factory_presets: Vec<ai_daw_plugin_api::FactoryPreset>,
 }
 
 /// 已成功加载过的插件（plugin id → 静态信息）。
@@ -39,6 +40,7 @@ fn remember_loaded(plugin_id: &str, plugin: &dyn ai_daw_plugin_api::Plugin) {
     let info = Arc::new(LoadedPlugin {
         params: plugin.params(),
         descriptor: plugin.descriptor(),
+        factory_presets: plugin.factory_presets(),
     });
     loaded()
         .lock()
@@ -441,6 +443,7 @@ mod tests {
             let mut project = Project::new("p");
             project.tracks.push(Track {
                 meta: None,
+                output: None,
                 id: TrackId(1),
                 name: "T".into(),
                 instrument: Some(PluginInstance {

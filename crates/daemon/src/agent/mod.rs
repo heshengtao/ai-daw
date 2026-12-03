@@ -372,11 +372,13 @@ pub fn agent_send(
 // 一轮对话
 // ---------------------------------------------------------------------------
 
-/// 工具定义 → OpenAI function 数组。
-fn tool_defs_json() -> Vec<serde_json::Value> {
-    crate::mcp::tools::definitions()
+/// 工具定义 → OpenAI function 数组（含已安装扩展注册的工具）。
+fn tool_defs_json(state: &crate::state::AppState) -> Vec<serde_json::Value> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<serde_json::Value> = crate::mcp::tools::definitions()
         .into_iter()
         .map(|d| {
+            seen.insert(d.name.to_string());
             serde_json::json!({
                 "type": "function",
                 "function": {
@@ -386,7 +388,29 @@ fn tool_defs_json() -> Vec<serde_json::Value> {
                 }
             })
         })
-        .collect()
+        .collect();
+    for (name, description, mut parameters) in crate::extensions::mcp_tool_defs(state) {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        if let Some(obj) = parameters.as_object_mut() {
+            obj.entry("type")
+                .or_insert_with(|| serde_json::Value::String("object".into()));
+            obj.entry("properties")
+                .or_insert_with(|| serde_json::Value::Object(Default::default()));
+        } else {
+            parameters = serde_json::json!({ "type": "object", "properties": {} });
+        }
+        out.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+            }
+        }));
+    }
+    out
 }
 
 /// 从 `head` 沿 `parent` 链还原 OpenAI 消息数组。
@@ -524,7 +548,10 @@ async fn run_turn(
     );
     let _ = rt.sessions.save(&session);
 
-    let tools = tool_defs_json();
+    let tools = {
+        let state = app.state::<Arc<crate::state::AppState>>();
+        tool_defs_json(&state)
+    };
 
     // 2. 循环。
     loop {

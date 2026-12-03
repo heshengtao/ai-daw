@@ -4,19 +4,22 @@
 
 | 工具 | 参数 | 说明 |
 | --- | --- | --- |
-| `set_gain` | `track`,`gain_db` | 轨道增益（-60..12 dB）。 |
+| `set_gain` | `track`,`gain_db` | 轨道增益（`-inf` / ≤ `-96 dB` 严格静音 0.0 .. `12 dB`，音频线程 ~2 ms 平滑过渡无咔哒声）。 |
 | `set_pan` | `track`,`pan` | 声像（-1 左 .. 1 右）。 |
 | `set_mute` | `track`,`on` | 静音。 |
-| `set_solo` | `track`,`on` | 独奏（有任一独奏时其余自动静音）。 |
+| `set_solo` | `track`,`on` | 独奏（自动保留独奏轨的上游馈入与下游 `output`/`sends` 总线）。 |
+| `set_track_output` | `track`,`output?` | **子混音路由**：把轨道输出改送另一条总线轨 `output`（支持嵌套编组，自动拒环）；`null` 退回直接送 Master。 |
+| `set_pan_law` | `pan_law` | **工程声像律**：`"linear"`（默认） / `"equal_power_3db"` / `"equal_power_45db"` / `"equal_power_0db"`。 |
 | `set_master_gain` | `gain_db` | 总输出增益。 |
-| `set_sends` | `track`,`sends` | 发送列表（**整体替换**）：`[{"target":<轨道 id>,"gain_db":<dB>}]`。 |
-| `set_automation` | `track`,`param`,`points` | 自动化车道（**整体替换**）：`param` 为 `gain_db`/`pan`/`cc:<0..=127>`（MIDI 控制变化），或 `inst:<参数id>`（轨道乐器）/ `fx<i>:<参数id>`（效果链第 `i` 个，`i` 从 **0** 起）；`points` 为 `[{"beat":<拍>,"value":<值>}]`，空数组 = 删除。 |
+| `set_sends` | `track`,`sends` | 发送列表（**整体替换**）：`[{"target":<轨道 id>,"gain_db":<dB>,"mode?":"post"|"pre","mute?":<bool>}]`。 |
+| `set_automation` | `track`,`param`,`points` | 自动化车道（**整体替换**）：`param` 为 `gain_db`/`pan`/`cc:<0..=127>` 或 `cc:<0..=15>:<0..=127>`（指定通道 MIDI CC）、`at:<0..=15>`，或 `inst:<参数id>` / `fx<i>:<参数id>`（效果链第 `i` 个，`i` 从 **0** 起）；`points` 为 `[{"beat":<拍>,"value":<值>}]`，空数组 = 删除。 |
 | `get_levels` | `points?` | 只读：读一次电平表（主输出 / 录音输入的峰值，线性与 dBFS）。主输出只在播放时有内容。 |
 | `preview_track_mix` | `track`,`gain_db?`,`pan?`,`mute?`,`solo?` | **实时预听**一轨的混音值：不写工程、不进撤销（与界面拖动推子一致）。要让改动落地仍用 `set_gain` 等。 |
 
 **要点**
-- **总线**：新建一条空轨道当总线，把源轨的 `set_sends` 指向它；总线照常去 master，
-  所以「发送」是**额外复制**一份推子后信号，不是改路由。
+- **子混音编组 vs 发送**：`set_track_output(track, bus_id)` 是**主输出改道**（干湿全进 Drum/Vocal/Mix Bus）；`set_sends` 是**额外并联复制**（混响/延迟发送，支持 `"pre"` 推子前取点与 `mute` 开关）。
+- **自动延迟补偿（PDC）**：播放器按 DAG 路由图逐路累加内置限幅器及 VST3/CLAP/AU 插件自报的 `latency_samples()`，自动对较早到达的并联支路、send 支路与侧链键插入对齐延迟，保持相位不漂移。
+- **总线与独奏**：独奏一条轨道时，其上游馈入轨与下游 `output`/`sends` 总线都会自动保持发声；反馈环路由会被命令校验直接拒绝。
 - **概览就能看到路由**：`get_project_overview` 现在带每条轨道的 `sends`（目标 + 增益）与
   `automation`（参数名 + 点数）；曲线点本身用 `get_project` 取。
 - 自发送（`target` = 自身）会被丢弃；指向不存在轨道的发送会被忽略。

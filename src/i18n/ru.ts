@@ -2100,6 +2100,8 @@ const ru: Record<string, string> = {
   "drive.note": "Дисторшн с мягким клиппингом · драйв / тембр / микс",
   "eq.name": "EQ",
   "eq.note": "Двухполосный EQ (низ / верх) · прозрачен в нейтральном положении",
+  "parametricEq.name": "Параметрический EQ",
+  "parametricEq.note": "6-полосный 64-битный EQ (HPF + Low Shelf + 2×Peak + High Shelf + LPF)",
   "compressor.name": "Компрессор",
   "compressor.note": "Стереосвязанная компрессия · без задержки · готов к сайдчейну (приглушить одну дорожку другой)",
   "limiter.name": "Лимитер",

@@ -95,7 +95,7 @@ pub enum NoteExpressionKind {
 /// `range_semitones` 是插件实际使用的弯音范围（默认 2 个半音）。非有限或非正范围回落到 2。
 pub fn cents_to_pitch_bend(cents: i16, range_semitones: f32) -> u16 {
     let range = if range_semitones.is_finite() && range_semitones > 0.0 {
-        range_semitones.clamp(0.01, 24.0)
+        range_semitones.clamp(0.01, 48.0)
     } else {
         2.0
     };
@@ -122,16 +122,26 @@ pub fn pitch_bend_midi_bytes_on(cents: i16, range_semitones: f32, channel: u8) -
     ]
 }
 
+/// VST3 `kTuningTypeID` 标准归一化范围：0.0 = -120 半音，0.5 = 0 半音，1.0 = +120 半音。
+pub const VST3_TUNING_RANGE_SEMITONES: f32 = 120.0;
+
 /// 音分 → 逐音表达式归一化值（双极，中心 0.5）。
 ///
 /// 与 [`cents_to_pitch_bend`] 使用同一个弯音范围约定，便于不同后端得到一致的听感。
 pub fn cents_to_note_expression(cents: i16, range_semitones: f32) -> f64 {
     let range = if range_semitones.is_finite() && range_semitones > 0.0 {
-        range_semitones.clamp(0.01, 24.0)
+        range_semitones.clamp(0.01, 48.0)
     } else {
         2.0
     };
     let normalized = 0.5 + f64::from(cents) / (f64::from(range) * 100.0) * 0.5;
+    normalized.clamp(0.0, 1.0)
+}
+
+/// 音分 → VST3 标准 `NoteExpressionType::Tuning` 归一化值（±120 半音映射到 0.0..=1.0）。
+pub fn cents_to_vst3_tuning(cents: i16) -> f64 {
+    let normalized =
+        0.5 + f64::from(cents) / (f64::from(VST3_TUNING_RANGE_SEMITONES) * 100.0) * 0.5;
     normalized.clamp(0.0, 1.0)
 }
 
@@ -185,6 +195,14 @@ mod tests {
         assert!((cents_to_note_expression(200, 2.0) - 1.0).abs() < 1e-9);
         assert!((cents_to_note_expression(-200, 2.0) - 0.0).abs() < 1e-9);
         assert!((cents_to_note_expression(100, 2.0) - 0.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cents_map_to_vst3_tuning_over_120_semitones() {
+        assert!((cents_to_vst3_tuning(0) - 0.5).abs() < 1e-12);
+        assert!((cents_to_vst3_tuning(12_000) - 1.0).abs() < 1e-12);
+        assert!((cents_to_vst3_tuning(-12_000) - 0.0).abs() < 1e-12);
+        assert!((cents_to_vst3_tuning(200) - (0.5 + 2.0 / 240.0)).abs() < 1e-12);
     }
 
     #[test]

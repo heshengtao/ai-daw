@@ -162,6 +162,8 @@ impl Block {
 #[derive(Debug, Clone, Copy)]
 pub struct Voice {
     pub note: u8,
+    pub channel: u8,
+    pub sustained: bool,
     velocity: f32,
     /// 单音音量（0.0..=1.0，1.0 = 不衰减）；由 `NoteVolume` 事件设定，与力度互不影响。
     volume: f32,
@@ -204,6 +206,8 @@ impl Voice {
     pub const fn idle() -> Self {
         Voice {
             note: 0,
+            channel: 0,
+            sustained: false,
             velocity: 0.0,
             volume: 1.0,
             bend_cents: 0.0,
@@ -231,15 +235,23 @@ impl Voice {
         }
     }
 
-    pub fn note_on(&mut self, note: u8, velocity: u8, glide: f32) {
-        let from = if self.stage == Stage::Idle { None } else { Some(self.freq) };
+    pub fn note_on(
+        &mut self,
+        note: u8,
+        velocity: u8,
+        channel: u8,
+        from_freq: Option<f64>,
+        glide: f32,
+    ) {
         self.note = note;
+        self.channel = channel & 0x0F;
+        self.sustained = false;
         self.velocity = velocity as f32 / 127.0;
         // 新音先按「不衰减」起，随后的 `NoteVolume`（若有）再覆盖——复用声部因此不会残留旧音量。
         self.volume = 1.0;
         self.target_freq = note_freq(note);
         // 滑音：接着上一个音的音高滑过去；否则直接到位。
-        self.freq = match from {
+        self.freq = match from_freq {
             Some(prev) if glide > 0.0 => prev,
             _ => self.target_freq,
         };
@@ -295,14 +307,63 @@ impl Voice {
         (x as f32 / u32::MAX as f32) * 2.0 - 1.0
     }
 
+    pub fn current_env(&self) -> f32 {
+        self.env
+    }
+
+    pub fn force_stop(&mut self) {
+        self.stage = Stage::Idle;
+        self.fstage = Stage::Idle;
+        self.sustained = false;
+        self.env = 0.0;
+        self.fenv = 0.0;
+    }
+
     /// 推进一个输出采样：2x 过采样时内部跑两次，再用 4-tap 半带 FIR 抽取。
-    pub fn next_sample(&mut self, sample_rate: f64, p: &Params, b: &Block, lfo: f32) -> f32 {
+    pub fn next_sample(
+        &mut self,
+        sample_rate: f64,
+        p: &Params,
+        b: &Block,
+        lfo: f32,
+        mod_wheel: f32,
+        expression: f32,
+        volume_cc: f32,
+        brightness_octaves: f32,
+    ) -> f32 {
         if b.oversample <= 1 {
-            return self.render_sample(sample_rate, p, b, lfo);
+            return self.render_sample(
+                sample_rate,
+                p,
+                b,
+                lfo,
+                mod_wheel,
+                expression,
+                volume_cc,
+                brightness_octaves,
+            );
         }
         let sr = sample_rate * b.oversample as f64;
-        let s0 = self.render_sample(sr, p, b, lfo);
-        let s1 = self.render_sample(sr, p, b, lfo);
+        let s0 = self.render_sample(
+            sr,
+            p,
+            b,
+            lfo,
+            mod_wheel,
+            expression,
+            volume_cc,
+            brightness_octaves,
+        );
+        let s1 = self.render_sample(
+            sr,
+            p,
+            b,
+            lfo,
+            mod_wheel,
+            expression,
+            volume_cc,
+            brightness_octaves,
+        );
         let history = [self.decim_prev[0], self.decim_prev[1], s0, s1];
         self.decim_prev = [s0, s1];
         // 半带低通：通带到内部 Nyquist/2（= 输出 Nyquist），压住折叠回基带的镜像。
@@ -346,7 +407,18 @@ impl Voice {
     }
 
     /// 单个内部采样的完整声部 DSP（过采样时会被同一输出采样调用两次）。
-    fn render_sample(&mut self, sample_rate: f64, p: &Params, b: &Block, lfo: f32) -> f32 {
+    #[allow(clippy::too_many_arguments)]
+    fn render_sample(
+        &mut self,
+        sample_rate: f64,
+        p: &Params,
+        b: &Block,
+        lfo: f32,
+        mod_wheel: f32,
+        expression: f32,
+        volume_cc: f32,
+        brightness_octaves: f32,
+    ) -> f32 {
         if self.stage == Stage::Idle {
             return 0.0;
         }
@@ -402,16 +474,15 @@ impl Voice {
         };
 
         // ---- 音高：滑音 + LFO 颤音 + 音高包络（可下扫 / 上扫） ----
-        if p.glide > 0.0 {
-            let step = 1.0 / secs(p.glide).max(1.0);
-            let diff = self.target_freq - self.freq;
-            if diff.abs() <= step {
+        if p.glide > 0.0 && (self.freq - self.target_freq).abs() > 1e-6 {
+            let tau = (p.glide as f64 / 4.0).max(1.0 / sr);
+            let alpha = 1.0 - (-1.0 / (tau * sr)).exp();
+            self.freq += (self.target_freq - self.freq) * alpha;
+            if (self.freq - self.target_freq).abs() <= 1e-4 {
                 self.freq = self.target_freq;
-            } else {
-                self.freq += diff.signum() * step;
             }
         }
-        let mut semis = p.lfo_pitch * lfo + self.bend_cents / 100.0;
+        let mut semis = (p.lfo_pitch + mod_wheel * 0.5) * lfo + self.bend_cents / 100.0;
         if b.pitch_step > 0.0 {
             let amount =
                 if p.pitch_env_dir > 0.5 { 1.0 - self.pitch_env } else { self.pitch_env };
@@ -489,8 +560,10 @@ impl Voice {
         // ---- 状态变量滤波（2 极点）：截止 = 基础截止 × 包络量 × 键跟随 × LFO ----
         let octaves = self.note as f32 / 12.0 - 5.0;
         let env_for_filter = if p.filter_env_mode > 0.5 { self.fenv } else { self.env };
-        let bend =
-            p.filter_env * env_for_filter * 7.0 + p.key_follow * octaves + p.lfo_filter * lfo * 2.0;
+        let bend = p.filter_env * env_for_filter * 7.0
+            + p.key_follow * octaves
+            + p.lfo_filter * lfo * 2.0
+            + brightness_octaves;
         let fc = (20.0 * 900.0f32.powf(p.cutoff) * 2f32.powf(bend))
             .clamp(20.0, (sr * 0.45) as f32);
         let g = (std::f64::consts::PI * fc as f64 / sr).tan() as f32;
@@ -513,7 +586,7 @@ impl Voice {
             sig = (sig * b.crush_levels).round() / b.crush_levels;
         }
 
-        sig * self.env * self.velocity * self.volume
+        sig * self.env * self.velocity * self.volume * expression * volume_cc
     }
 }
 

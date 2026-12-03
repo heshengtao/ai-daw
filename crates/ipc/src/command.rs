@@ -1,8 +1,8 @@
 use crate::model::{
     ArticulationSource, ArticulationSwitch, AudioSource, AutomationPoint, BeatFilter, ClipId,
     ClipPlacement, ClipRef, CueSheetPlan, FitMode, HarmonyBar, MidiEventAt, MpeConfig, Note,
-    NoteEdit, NotePatch, NoteRange, NoteTag, PitchRange, Section, Send, StrumDirection, TrackId,
-    VelocityShape,
+    NoteEdit, NotePatch, NoteRange, NoteTag, PanLaw, PitchRange, Section, Send, StrumDirection,
+    TrackId, VelocityShape,
 };
 
 /// 命令：期望的状态变更请求。
@@ -160,8 +160,15 @@ pub enum Command {
     SetSolo { track: TrackId, solo: bool },
     /// 设置总输出增益（dB）。
     SetMasterGain(f32),
+    /// 设置工程声像律（`Linear` / `EqualPower3db` / `EqualPower45db` / `EqualPower0db`）。
+    SetPanLaw(PanLaw),
     /// 设置轨道的发送列表（**整体替换**；空 = 清空发送）。
     SetSends { track: TrackId, sends: Vec<Send> },
+    /// 设置轨道的输出总线（`None` = 直接送到 Master 总输出）。
+    SetTrackOutput {
+        track: TrackId,
+        output: Option<TrackId>,
+    },
     /// 设置一条自动化车道（**整体替换**该参数的曲线；`points` 为空 = 删除该车道）。
     ///
     /// `param` 取名如 `"gain_db"` / `"pan"`；未知名字会被保留但求值时忽略。

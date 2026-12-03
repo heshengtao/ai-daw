@@ -144,7 +144,7 @@ mod tests {
         assert_eq!(plugin.descriptor().id, "sf2.user.deadbeef.0.0");
         plugin.prepare(48_000.0, 256);
 
-        let ctx = ProcessContext { sample_rate: 48_000.0, block_size: 256, tempo: 120.0, playing: true };
+        let ctx = ProcessContext { sample_rate: 48_000.0, block_size: 256, tempo: 120.0, playing: true, ..ProcessContext::default() };
         let mut left = vec![0.0f32; 2048];
         let mut right = vec![0.0f32; 2048];
         let events = [TimedMidiEvent { frame: 0, channel: 0, event: MidiEvent::NoteOn { note: 60, velocity: 100 } }];

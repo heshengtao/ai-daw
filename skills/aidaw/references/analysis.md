@@ -4,10 +4,11 @@
 
 | 工具 | 参数 | 说明 |
 | --- | --- | --- |
-| `analyze_project` | `sample_rate`,`start_beat?`,`end_beat?`,`tracks?` | 离线渲染并返回响度（LUFS/LRA/真峰值）+ RMS + 平均幅度谱；可只分析一段/几条轨道。 |
-| `export_wav` | `path`,`sample_rate`,`start_beat?`,`end_beat?`,`tracks?` | 渲染并导出 WAV（含 0.5 s 尾音）；可只导出一段/几条轨道。 |
+| `analyze_project` | `sample_rate`,`start_beat?`,`end_beat?`,`tracks?` | 离线渲染并返回响度（LUFS/LRA/真峰值）+ RMS + **4096 点平均幅度谱（`bin_hz`, 2049 bins）+ 立体声相容性（`stereo`: correlation / low_end_correlation / balance_db / mid_side_ratio_db / mono_loss_db）+ 7 频段能量（`bands`）+ 动态比（`crest_factor_db` / `plr_db`）**。 |
+| `export_wav` | `path`,`sample_rate`,`start_beat?`,`end_beat?`,`tracks?`,`bit_depth?`,`dither?` | 渲染并导出 WAV（含 0.5 s 尾音）；`bit_depth` 支持 `"16"`（默认） / `"24"` / `"32f"`，`dither` 启用确定性 TPDF 抖动（仅对整数格式生效）。 |
 | `export_midi` | `path`,`tracks?` | 导出**标准 MIDI 文件**（`.mid`，SMF type 1）：指挥轨（速度图 / 拍号图 / 段落标记）+ 每条带音符的轨道一条 MIDI 轨（轨道名 / 音符 / 逐音歌词 / CC 自动化）。音频轨不进 MIDI，不渲染音频、很快。 |
-| `master_project` | `path?`,`target_lufs`,`ceiling_dbtp`,`stereo_width`,`as_track?` | **母带处理**（纯 DSP）：响度归一 + 真峰值限幅 + 立体声宽度。`as_track=true` 与界面「母带处理」一致——落到一条**新音频轨**（可 A/B、可撤销）；否则用 `path` 写成 WAV 并返回处理前后的响度与真峰值。 |
+| `master_project` | `path?`,`target_lufs`,`ceiling_dbtp`,`stereo_width`,`as_track?`,`bit_depth?`,`dither?` | **母带处理**（纯 DSP）：响度归一 + 真峰值限幅 + 立体声宽度。`as_track=true` 与界面「母带处理」一致——落到一条**新音频轨**（可 A/B、可撤销）；否则用 `path` 写成 WAV（推荐 `bit_depth="24", dither=true` 或 `"32f"`）并返回处理前后的响度与真峰值。 |
+| `export_stems` | `dir`,`sample_rate?`,`tracks?`,`include_mix?`,`include_master_effects?`,`prefix?`,`bit_depth?`,`dither?` | **分轨导出**：每轨保留其下游 `output` 编组与 `sends` 总线、外部侧链触发源保持静音触发（不混入分轨音轨）、默认旁通 Master 总线效果（除非 `include_master_effects=true`）。 |
 | `detect_tempo` | `track` | **节拍检测**（Beat This!）：对该轨第一段音频推出**单一全局 BPM + 拍号**写进工程，并把片段首重拍对齐到小节线（速度 / 拍号 / 片段位置**一次事务**，可整体撤销）。需要已安装 Beat This! 模型（`final0`，约 83 MB，在「管理器 → 模型」下载）；没有权重会报错。 |
 
 **要点**

@@ -74,14 +74,24 @@ impl Plugin for Chorus {
         PARAM_TABLE
             .iter()
             .map(|(id, name, min, max, default)| ParamInfo {
-                id: (*id).into(),
-                name: (*name).into(),
-                min: *min,
-                max: *max,
-                default: *default,
-                automatable: true,
+                unit: Some(match *id {
+                    "rate" => "Hz".into(),
+                    _ => "%".into(),
+                }),
+                ..ParamInfo::basic(*id, *name, *min, *max, *default, true)
             })
             .collect()
+    }
+
+    fn format_param(&self, id: &ParamId, value: f32) -> Option<String> {
+        match id.0.as_str() {
+            "rate" => {
+                let hz = MIN_RATE_HZ + (MAX_RATE_HZ - MIN_RATE_HZ) * value.clamp(0.0, 1.0) as f64;
+                Some(format!("{hz:.2} Hz"))
+            }
+            "depth" | "mix" => Some(format!("{:.0}%", value.clamp(0.0, 1.0) * 100.0)),
+            _ => None,
+        }
     }
 
     fn get_param(&self, id: &ParamId) -> Option<f32> {
@@ -188,7 +198,7 @@ mod tests {
     use super::*;
 
     fn ctx(frames: usize) -> ProcessContext {
-        ProcessContext { sample_rate: 48_000.0, block_size: frames, tempo: 120.0, playing: true }
+        ProcessContext { sample_rate: 48_000.0, block_size: frames, tempo: 120.0, playing: true, ..ProcessContext::default() }
     }
 
     /// `mix = 0` 必须逐样本等于输入。

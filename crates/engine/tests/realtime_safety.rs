@@ -48,6 +48,7 @@ fn schedule() -> ScheduledEvents {
     project.transport.tempo = 120.0;
     project.tracks.push(Track {
         meta: None,
+        output: None,
         id: TrackId(1),
         name: "Lead".into(),
         instrument: Some(PluginInstance {
@@ -196,6 +197,7 @@ fn schedule() -> ScheduledEvents {
     // 一条总线轨道：接收上面那条轨道的发送。
     project.tracks.push(Track {
         meta: None,
+        output: None,
         id: TrackId(2),
         name: "Bus".into(),
         instrument: None,

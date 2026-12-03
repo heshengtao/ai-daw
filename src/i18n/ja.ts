@@ -2100,6 +2100,8 @@ const ja: Record<string, string> = {
   "drive.note": "ソフトクリップ歪み · ドライブ / トーン / ミックス",
   "eq.name": "EQ",
   "eq.note": "2 バンド EQ（低域 / 高域）· フラットなら素通し",
+  "parametricEq.name": "パラメトリック EQ",
+  "parametricEq.note": "6 バンド 64-bit パラメトリック EQ（HPF + Low Shelf + 2×Peak + High Shelf + LPF）",
   "compressor.name": "コンプレッサー",
   "compressor.note": "ステレオリンクのコンプレッション · レイテンシーゼロ · サイドチェイン対応（あるトラックで別のトラックをダッキング）",
   "limiter.name": "リミッター",

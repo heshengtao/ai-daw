@@ -105,6 +105,10 @@ async fn rpc_handler(
             format: crate::commands::ExportFormat,
             #[serde(default)]
             bitrate_kbps: Option<u32>,
+            #[serde(default)]
+            bit_depth: Option<String>,
+            #[serde(default)]
+            dither: Option<bool>,
         }
         fn default_rate() -> u32 {
             44_100
@@ -129,6 +133,8 @@ async fn rpc_handler(
             parsed.sample_rate,
             parsed.format,
             parsed.bitrate_kbps,
+            parsed.bit_depth,
+            parsed.dither,
         )
         .await
         {

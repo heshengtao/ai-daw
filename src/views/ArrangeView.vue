@@ -203,6 +203,7 @@ const FX_ICONS: Record<string, Component> = {
   "builtin.chorus": ArrowsRightLeftIcon,
   "builtin.drive": BoltIcon,
   "builtin.eq": AdjustmentsHorizontalIcon,
+  "builtin.parametric_eq": AdjustmentsHorizontalIcon,
   "builtin.compressor": ChartBarIcon,
   "builtin.limiter": ArrowsPointingInIcon,
 };

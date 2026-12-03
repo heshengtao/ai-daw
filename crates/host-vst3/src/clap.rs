@@ -28,26 +28,34 @@
 //! 旧实现让音频回调去锁插件实例，而主线程 `open_window` 又长时间持有同一把锁，一开插件
 //! 界面就会把实时线程卡住（`buffer underrun`）甚至双向死锁——这是「开自带界面就卡死」的根因。
 
-use std::ffi::CStr;
+use std::collections::BTreeMap;
+use std::ffi::{CStr, CString};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use clack_extensions::audio_ports::{
+    AudioPortInfoBuffer, AudioPortRescanFlags, HostAudioPorts, HostAudioPortsImpl, PluginAudioPorts,
+};
 use clack_extensions::gui::{GuiConfiguration, GuiError, GuiSize, HostGui, HostGuiImpl, PluginGui};
+use clack_extensions::latency::{HostLatency, HostLatencyImpl, PluginLatency};
 use clack_extensions::params::{
     HostParams, HostParamsImplMainThread, HostParamsImplShared, ParamClearFlags, ParamInfoBuffer,
     ParamInfoFlags, ParamRescanFlags, PluginParams,
 };
+use clack_extensions::preset_discovery::{prelude::*, HostPresetLoadImpl};
 use clack_extensions::state::{HostState, HostStateImpl, PluginState};
 use clack_extensions::thread_check::{HostThreadCheck, HostThreadCheckImpl};
 use clack_host::events::event_types::{
     MidiEvent as ClapMidiEvent, NoteExpressionEvent, NoteExpressionType, NoteOffEvent, NoteOnEvent,
-    ParamValueEvent,
+    ParamValueEvent, TransportEvent, TransportFlags,
 };
+use clack_host::events::{EventFlags, EventHeader};
 use clack_host::prelude::*;
+use clack_host::utils::{BeatTime, SecondsTime};
 
 use ai_daw_plugin_api::{
-    pitch_bend_midi_bytes_on, IoLayout, MidiEvent as HostEvent, NoteExpressionKind,
+    pitch_bend_midi_bytes_on, FactoryPreset, IoLayout, MidiEvent as HostEvent, NoteExpressionKind,
     NoteExpressionSupport, ParamId, ParamInfo, Plugin, PluginCapabilities, PluginDescriptor,
     PluginError, PluginKind, ProcessContext, TimedMidiEvent,
 };
@@ -229,6 +237,31 @@ impl HostStateImpl for ClapHostMainThread<'_> {
     fn mark_dirty(&self) {}
 }
 
+impl HostPresetLoadImpl for ClapHostMainThread<'_> {
+    fn on_error(
+        &self,
+        _location: Location,
+        _load_key: Option<&CStr>,
+        _os_error: i32,
+        _message: Option<&CStr>,
+    ) {
+    }
+
+    fn loaded(&self, _location: Location, _load_key: Option<&CStr>) {}
+}
+
+impl HostLatencyImpl for ClapHostMainThread<'_> {
+    fn changed(&self) {}
+}
+
+impl HostAudioPortsImpl for ClapHostMainThread<'_> {
+    fn is_rescan_flag_supported(&self, _flag: AudioPortRescanFlags) -> bool {
+        false
+    }
+
+    fn rescan(&self, _flags: AudioPortRescanFlags) {}
+}
+
 /// 宿主句柄。
 struct ClapHost;
 
@@ -239,9 +272,12 @@ impl HostHandlers for ClapHost {
 
     fn declare_extensions(builder: &mut HostExtensions<Self>, _shared: &Self::Shared<'_>) {
         builder
+            .register::<HostAudioPorts>()
             .register::<HostParams>()
             .register::<HostState>()
             .register::<HostGui>()
+            .register::<HostPresetLoad>()
+            .register::<HostLatency>()
             .register::<HostThreadCheck>();
     }
 }
@@ -402,6 +438,17 @@ struct ClapParamMeta {
     max: f64,
     default: f64,
     automatable: bool,
+    group: Option<String>,
+    step_count: Option<u32>,
+    value_labels: Vec<String>,
+    is_bypass: bool,
+    is_hidden: bool,
+}
+
+#[derive(Clone)]
+struct ClapPresetTarget {
+    file_path: Option<CString>,
+    load_key: Option<CString>,
 }
 
 // ---------------------------------------------------------------------------
@@ -422,6 +469,8 @@ pub struct ClapEditorHandle {
     resize: Arc<Mutex<Option<ResizeFn>>>,
     /// 插件的 `request_callback` 旗子。
     callback_requested: Arc<AtomicBool>,
+    params: Arc<Vec<ClapParamMeta>>,
+    presets: Arc<Vec<(FactoryPreset, ClapPresetTarget)>>,
 }
 
 impl ClapEditorHandle {
@@ -436,6 +485,50 @@ impl ClapEditorHandle {
         };
         let instance = SharedInstance(instance);
         crate::dispatch::on_main_thread(move || save_state_here(&instance)).unwrap_or_default()
+    }
+
+    /// 格式化参数值（在主线程调用 `value_to_text`）。
+    pub fn format_param(&self, id: &ParamId, value: f32) -> Option<String> {
+        let clap_id = self.params.iter().find(|p| &p.id == id)?.clap_id;
+        let instance = self.instance.as_ref().map(Arc::clone)?;
+        let shared = SharedInstance(instance);
+        crate::dispatch::on_main_thread(move || format_param_here(&shared, clap_id, value))
+            .ok()
+            .flatten()
+    }
+
+    /// 枚举插件自报的出厂预设。
+    pub fn factory_presets(&self) -> Vec<FactoryPreset> {
+        self.presets.iter().map(|(p, _)| p.clone()).collect()
+    }
+
+    /// 加载出厂预设（派发到主线程调用 `PluginPresetLoad::load_from_location`）。
+    pub fn load_factory_preset(&self, index: usize) -> Result<(), HostError> {
+        let (_, target) = self
+            .presets
+            .get(index)
+            .ok_or_else(|| HostError::Editor(format!("预设序号 {index} 超出范围")))?
+            .clone();
+        let instance = self
+            .instance
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| HostError::Editor("CLAP 实例已释放".into()))?;
+        let shared = SharedInstance(instance);
+        crate::dispatch::on_main_thread(move || load_preset_here(&shared, &target))
+            .unwrap_or_else(|_| Err("主线程已退出".into()))
+            .map_err(HostError::Editor)
+    }
+
+    /// 读取所有参数当前值（在主线程查询 `PluginParams::get_value`）。
+    pub fn read_params(&self) -> BTreeMap<String, f32> {
+        let Some(instance) = self.instance.as_ref().map(Arc::clone) else {
+            return BTreeMap::new();
+        };
+        let shared = SharedInstance(instance);
+        let params = Arc::clone(&self.params);
+        crate::dispatch::on_main_thread(move || read_params_here(&shared, &params))
+            .unwrap_or_default()
     }
 }
 
@@ -481,7 +574,8 @@ pub struct ClapHostedPlugin {
     name: String,
     kind: PluginKind,
     io: IoLayout,
-    params: Vec<ClapParamMeta>,
+    params: Arc<Vec<ClapParamMeta>>,
+    presets: Arc<Vec<(FactoryPreset, ClapPresetTarget)>>,
     /// 是否自带原生界面（构造时探测一次）。
     has_editor: bool,
     /// 插件实例。
@@ -508,6 +602,9 @@ pub struct ClapHostedPlugin {
     out_ports: AudioPorts,
     /// 音频输入端口的副本（CLAP 的输入是只读的，不能与输出别名）。
     in_buf: Vec<Vec<f32>>,
+    /// 辅助侧链输入端口的副本（port 1；仅当 `sidechain_ch > 0` 时使用）。
+    sc_buf: Vec<Vec<f32>>,
+    sidechain_ch: u8,
     /// 处理输出暂存（处理完再拷回引擎的平面缓冲）。
     out_buf: Vec<Vec<f32>>,
     /// 输入事件缓冲：本块 MIDI + 待送达的参数变更。
@@ -520,6 +617,10 @@ pub struct ClapHostedPlugin {
     pending: Vec<(ParamId, f32)>,
     /// 通道弯音范围（半音）。
     pitch_bend_range: f32,
+    /// 递增样本计数器（给 CLAP `steady_time`）。
+    steady_time: i64,
+    /// 插件自报处理延迟（采样数，在 `activate` 后由主线程查询并缓存）。
+    latency: usize,
 }
 
 // SAFETY: clack 故意把 `PluginInstance` 标记为 `!Send`，因为 CLAP 有自己的线程模型
@@ -589,11 +690,31 @@ impl ClapHostedPlugin {
         )
         .map_err(|e| HostError::Load(e.to_string()))?;
 
-        let params = collect_params(&mut instance);
+        let params = Arc::new(collect_params(&mut instance));
+        let presets = Arc::new(collect_factory_presets(entry, &mut instance, plugin_id));
         let has_editor = instance
             .plugin_handle()
             .get_extension::<PluginGui>()
             .is_some();
+        let sidechain_ch = if kind == PluginKind::Effect {
+            let handle = instance.plugin_handle();
+            handle
+                .get_extension::<PluginAudioPorts>()
+                .and_then(|ports| {
+                    if ports.count(&handle, true) >= 2 {
+                        let mut info = AudioPortInfoBuffer::new();
+                        ports
+                            .get(&handle, 1, true, &mut info)
+                            .map(|p| p.channel_count.min(ENGINE_CHANNELS as u32) as u8)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let in_port_cap = if sidechain_ch > 0 { 2 } else { 1 };
 
         Ok(ClapHostedPlugin {
             id,
@@ -604,6 +725,7 @@ impl ClapHostedPlugin {
                 outputs: ENGINE_CHANNELS as u16,
             },
             params,
+            presets,
             has_editor,
             instance: ManuallyDrop::new(Arc::new(Mutex::new(instance))),
             gui_closed,
@@ -614,15 +736,19 @@ impl ClapHostedPlugin {
             processor: None,
             sample_rate: 48_000.0,
             block_size: DEFAULT_BLOCK,
-            in_ports: AudioPorts::with_capacity(ENGINE_CHANNELS, 1),
+            in_ports: AudioPorts::with_capacity(ENGINE_CHANNELS, in_port_cap),
             out_ports: AudioPorts::with_capacity(ENGINE_CHANNELS, 1),
             in_buf: vec![vec![0.0; DEFAULT_BLOCK]; ENGINE_CHANNELS],
+            sc_buf: vec![vec![0.0; DEFAULT_BLOCK]; sidechain_ch as usize],
+            sidechain_ch,
             out_buf: vec![vec![0.0; DEFAULT_BLOCK]; ENGINE_CHANNELS],
             in_events: EventBuffer::new(),
             out_events: EventBuffer::new(),
             param_queue: Vec::new(),
             pending: Vec::new(),
             pitch_bend_range: 2.0,
+            steady_time: 0,
+            latency: 0,
         })
     }
 
@@ -633,6 +759,8 @@ impl ClapHostedPlugin {
             gui_closed: Arc::clone(&self.gui_closed),
             resize: Arc::clone(&self.resize),
             callback_requested: Arc::clone(&self.callback_requested),
+            params: Arc::clone(&self.params),
+            presets: Arc::clone(&self.presets),
         }
     }
 
@@ -689,14 +817,20 @@ impl Drop for ClapHostedPlugin {
 fn activate_here(
     instance: &SharedInstance,
     config: PluginAudioConfiguration,
-) -> Result<StoppedPluginAudioProcessor<ClapHost>, HostError> {
+) -> Result<(StoppedPluginAudioProcessor<ClapHost>, usize), HostError> {
     let mut instance = instance
         .0
         .lock()
         .map_err(|_| HostError::Load("插件实例锁中毒".into()))?;
-    instance
+    let stopped = instance
         .activate(|_, _| (), config)
-        .map_err(|e| HostError::Load(e.to_string()))
+        .map_err(|e| HostError::Load(e.to_string()))?;
+    let handle = instance.plugin_handle();
+    let latency = handle
+        .get_extension::<PluginLatency>()
+        .map(|ext| ext.get(&handle) as usize)
+        .unwrap_or(0);
+    Ok((stopped, latency))
 }
 
 /// 在**当前线程**（主线程）上**重新激活**实例：先交回上一次的处理器去激活，再激活。
@@ -707,7 +841,7 @@ fn reactivate_here(
     instance: &SharedInstance,
     previous: Option<StoppedPluginAudioProcessor<ClapHost>>,
     config: PluginAudioConfiguration,
-) -> Result<StoppedPluginAudioProcessor<ClapHost>, HostError> {
+) -> Result<(StoppedPluginAudioProcessor<ClapHost>, usize), HostError> {
     let mut instance = instance
         .0
         .lock()
@@ -715,9 +849,15 @@ fn reactivate_here(
     if let Some(processor) = previous {
         instance.deactivate(processor);
     }
-    instance
+    let stopped = instance
         .activate(|_, _| (), config)
-        .map_err(|e| HostError::Load(e.to_string()))
+        .map_err(|e| HostError::Load(e.to_string()))?;
+    let handle = instance.plugin_handle();
+    let latency = handle
+        .get_extension::<PluginLatency>()
+        .map(|ext| ext.get(&handle) as usize)
+        .unwrap_or(0);
+    Ok((stopped, latency))
 }
 
 impl ClapEditorHandle {
@@ -927,11 +1067,41 @@ fn collect_params(instance: &mut PluginInstance<ClapHost>) -> Vec<ClapParamMeta>
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut text_buf = [0u8; 128];
     for index in 0..params.count(&handle) {
         let mut buffer = ParamInfoBuffer::new();
         let Some(info) = params.get_info(&handle, index, &mut buffer) else {
             continue;
         };
+        let module_raw = String::from_utf8_lossy(info.module);
+        let group = (!module_raw.is_empty()).then(|| module_raw.into_owned());
+        let is_stepped = info.flags.contains(ParamInfoFlags::IS_STEPPED);
+        let span = (info.max_value - info.min_value).round();
+        let step_count = if is_stepped && (1.0..=10_000.0).contains(&span) {
+            Some(span as u32)
+        } else {
+            None
+        };
+        let mut value_labels = Vec::new();
+        if info.flags.contains(ParamInfoFlags::IS_ENUM)
+            && is_stepped
+            && step_count.is_some_and(|s| s <= 32)
+        {
+            let count = step_count.unwrap_or(0);
+            let mut ok = true;
+            for step in 0..=count {
+                let v = info.min_value + f64::from(step);
+                if let Ok(slice) = params.value_to_text(&handle, info.id, v, &mut text_buf) {
+                    value_labels.push(String::from_utf8_lossy(slice).into_owned());
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                value_labels.clear();
+            }
+        }
         out.push(ClapParamMeta {
             clap_id: info.id,
             // CLAP 的参数 id 是整数（非 0）；字符串形式只是给工程文件用的稳定键。
@@ -941,7 +1111,233 @@ fn collect_params(instance: &mut PluginInstance<ClapHost>) -> Vec<ClapParamMeta>
             max: info.max_value,
             default: info.default_value,
             automatable: !info.flags.contains(ParamInfoFlags::IS_READONLY),
+            group,
+            step_count,
+            value_labels,
+            is_bypass: info.flags.contains(ParamInfoFlags::IS_BYPASS),
+            is_hidden: info.flags.contains(ParamInfoFlags::IS_HIDDEN),
         });
+    }
+    out
+}
+
+/// 枚举 CLAP 插件通过 `PresetDiscoveryFactory` 暴露的出厂预设（必须在主线程调用）。
+fn collect_factory_presets(
+    entry: &PluginEntry,
+    instance: &mut PluginInstance<ClapHost>,
+    target_plugin_id: &CStr,
+) -> Vec<(FactoryPreset, ClapPresetTarget)> {
+    if instance
+        .plugin_handle()
+        .get_extension::<PluginPresetLoad>()
+        .is_none()
+    {
+        return Vec::new();
+    }
+    let Some(factory) = entry.get_factory::<PresetDiscoveryFactory>() else {
+        return Vec::new();
+    };
+
+    #[derive(Default)]
+    struct PresetIndexer {
+        files: Vec<CString>,
+        has_plugin_location: bool,
+    }
+
+    impl IndexerImpl for PresetIndexer {
+        fn declare_filetype(&mut self, _: FileType) -> Result<(), clack_host::prelude::HostError> {
+            Ok(())
+        }
+
+        fn declare_location(
+            &mut self,
+            location: LocationInfo,
+        ) -> Result<(), clack_host::prelude::HostError> {
+            match location.location {
+                Location::Plugin => self.has_plugin_location = true,
+                Location::File { path } => {
+                    if self.files.len() < 64 {
+                        self.files.push(path.to_owned());
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn declare_soundpack(&mut self, _: Soundpack) -> Result<(), clack_host::prelude::HostError> {
+            Ok(())
+        }
+    }
+
+    struct Draft {
+        name: Option<String>,
+        load_key: Option<CString>,
+        file_path: Option<CString>,
+        matches_plugin: bool,
+        saw_plugin_id: bool,
+    }
+
+    struct Receiver<'a> {
+        target_id: &'a CStr,
+        current_file: Option<CString>,
+        draft: Option<Draft>,
+        collected: Vec<(FactoryPreset, ClapPresetTarget)>,
+    }
+
+    impl Receiver<'_> {
+        fn finish_draft(&mut self) {
+            let Some(draft) = self.draft.take() else {
+                return;
+            };
+            if draft.saw_plugin_id && !draft.matches_plugin {
+                return;
+            }
+            let Some(name) = draft.name.filter(|n| !n.is_empty()) else {
+                return;
+            };
+            let index = self.collected.len();
+            self.collected.push((
+                FactoryPreset {
+                    index,
+                    unit_id: 0,
+                    name,
+                    location: draft
+                        .file_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    load_key: draft
+                        .load_key
+                        .as_ref()
+                        .map(|k| k.to_string_lossy().into_owned()),
+                },
+                ClapPresetTarget {
+                    file_path: draft.file_path,
+                    load_key: draft.load_key,
+                },
+            ));
+        }
+    }
+
+    impl MetadataReceiverImpl for Receiver<'_> {
+        fn on_error(&mut self, _: i32, _: Option<&CStr>) {}
+
+        fn begin_preset(
+            &mut self,
+            name: Option<&CStr>,
+            load_key: Option<&CStr>,
+        ) -> Result<(), clack_host::prelude::HostError> {
+            self.finish_draft();
+            self.draft = Some(Draft {
+                name: name.map(|n| n.to_string_lossy().into_owned()),
+                load_key: load_key.map(|k| k.to_owned()),
+                file_path: self.current_file.clone(),
+                matches_plugin: false,
+                saw_plugin_id: false,
+            });
+            Ok(())
+        }
+
+        fn add_plugin_id(&mut self, plugin_id: UniversalPluginId) {
+            if let Some(d) = self.draft.as_mut() {
+                d.saw_plugin_id = true;
+                if plugin_id.abi.to_bytes().eq_ignore_ascii_case(b"clap")
+                    && plugin_id.id == self.target_id
+                {
+                    d.matches_plugin = true;
+                }
+            }
+        }
+
+        fn set_soundpack_id(&mut self, _: &CStr) {}
+        fn set_flags(&mut self, _: Flags) {}
+        fn add_creator(&mut self, _: &CStr) {}
+        fn set_description(&mut self, _: &CStr) {}
+        fn set_timestamps(
+            &mut self,
+            _: Option<clack_host::utils::Timestamp>,
+            _: Option<clack_host::utils::Timestamp>,
+        ) {
+        }
+
+        fn add_feature(&mut self, _: &CStr) {}
+
+        fn add_extra_info(&mut self, _: &CStr, _: &CStr) {}
+    }
+
+    let info = host_info();
+    let mut receiver = Receiver {
+        target_id: target_plugin_id,
+        current_file: None,
+        draft: None,
+        collected: Vec::new(),
+    };
+    for desc in factory.provider_descriptors() {
+        let Some(provider_id) = desc.id() else {
+            continue;
+        };
+        let Ok(mut provider) =
+            Provider::instantiate(PresetIndexer::default(), entry, provider_id, &info)
+        else {
+            continue;
+        };
+        receiver.current_file = None;
+        let _ = provider.get_metadata(Location::Plugin, &mut receiver);
+        receiver.finish_draft();
+
+        let files = provider.indexer().files.clone();
+        for path in files {
+            receiver.current_file = Some(path.clone());
+            let _ = provider.get_metadata(Location::File { path: &path }, &mut receiver);
+            receiver.finish_draft();
+        }
+    }
+    receiver.collected
+}
+
+/// 在当前线程上格式化参数显示值（必须在主线程调用）。
+fn format_param_here(instance: &SharedInstance, clap_id: ClapId, value: f32) -> Option<String> {
+    let mut instance = instance.0.lock().ok()?;
+    let handle = instance.plugin_handle();
+    let params = handle.get_extension::<PluginParams>()?;
+    let mut buf = [0u8; 128];
+    let slice = params
+        .value_to_text(&handle, clap_id, f64::from(value), &mut buf)
+        .ok()?;
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+/// 在当前线程上加载预设（必须在主线程调用）。
+fn load_preset_here(instance: &SharedInstance, target: &ClapPresetTarget) -> Result<(), String> {
+    let mut instance = instance
+        .0
+        .lock()
+        .map_err(|_| "插件实例锁中毒".to_string())?;
+    let handle = instance.plugin_handle();
+    let Some(ext) = handle.get_extension::<PluginPresetLoad>() else {
+        return Err("该插件不支持预设加载扩展".into());
+    };
+    let location = match target.file_path.as_deref() {
+        Some(path) => Location::File { path },
+        None => Location::Plugin,
+    };
+    ext.load_from_location(&handle, location, target.load_key.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+/// 在当前线程上读取全部参数值（必须在主线程调用）。
+fn read_params_here(instance: &SharedInstance, metas: &[ClapParamMeta]) -> BTreeMap<String, f32> {
+    let Ok(mut instance) = instance.0.lock() else {
+        return BTreeMap::new();
+    };
+    let handle = instance.plugin_handle();
+    let Some(params) = handle.get_extension::<PluginParams>() else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for meta in metas {
+        if let Some(v) = params.get_value(&handle, meta.clap_id) {
+            out.insert(meta.id.0.clone(), v as f32);
+        }
     }
     out
 }
@@ -1005,14 +1401,54 @@ impl Plugin for ClapHostedPlugin {
         self.params
             .iter()
             .map(|p| ParamInfo {
-                id: p.id.clone(),
-                name: p.name.clone(),
-                min: p.min as f32,
-                max: p.max as f32,
-                default: p.default as f32,
-                automatable: p.automatable,
+                group: p.group.clone(),
+                step_count: p.step_count,
+                value_labels: p.value_labels.clone(),
+                is_bypass: p.is_bypass,
+                is_hidden: p.is_hidden,
+                ..ParamInfo::basic(
+                    p.id.clone(),
+                    p.name.clone(),
+                    p.min as f32,
+                    p.max as f32,
+                    p.default as f32,
+                    p.automatable,
+                )
             })
             .collect()
+    }
+
+    fn format_param(&self, id: &ParamId, value: f32) -> Option<String> {
+        let clap_id = self.params.iter().find(|p| &p.id == id)?.clap_id;
+        let shared = SharedInstance(Arc::clone(&*self.instance));
+        let fallback = SharedInstance(Arc::clone(&*self.instance));
+        match crate::dispatch::on_main_thread(move || format_param_here(&shared, clap_id, value)) {
+            Ok(res) => res,
+            Err(_) => format_param_here(&fallback, clap_id, value),
+        }
+    }
+
+    fn factory_presets(&self) -> Vec<FactoryPreset> {
+        self.presets.iter().map(|(p, _)| p.clone()).collect()
+    }
+
+    fn load_factory_preset(&mut self, index: usize) -> Result<(), PluginError> {
+        let (_, target) = self
+            .presets
+            .get(index)
+            .ok_or_else(|| PluginError::OperationFailed(format!("预设序号 {index} 超出范围")))?
+            .clone();
+        let shared = SharedInstance(Arc::clone(&*self.instance));
+        let fallback_target = target.clone();
+        let res = match crate::dispatch::on_main_thread(move || load_preset_here(&shared, &target))
+        {
+            Ok(r) => r,
+            Err(_) => load_preset_here(
+                &SharedInstance(Arc::clone(&*self.instance)),
+                &fallback_target,
+            ),
+        };
+        res.map_err(PluginError::OperationFailed)
     }
 
     fn get_param(&self, id: &ParamId) -> Option<f32> {
@@ -1047,6 +1483,9 @@ impl Plugin for ClapHostedPlugin {
         for ch in self.in_buf.iter_mut() {
             ch.resize(self.block_size, 0.0);
         }
+        for ch in self.sc_buf.iter_mut() {
+            ch.resize(self.block_size, 0.0);
+        }
         for ch in self.out_buf.iter_mut() {
             ch.resize(self.block_size, 0.0);
         }
@@ -1076,7 +1515,10 @@ impl Plugin for ClapHostedPlugin {
             Err(_) => activate_here(&fallback, config),
         };
         match activated {
-            Ok(stopped) => self.processor = Some(PluginAudioProcessor::Stopped(stopped)),
+            Ok((stopped, latency)) => {
+                self.latency = latency;
+                self.processor = Some(PluginAudioProcessor::Stopped(stopped));
+            }
             // 只在这里报一次（非实时线程）；失败意味着这条轨会静音。
             Err(err) => eprintln!("CLAP 插件激活失败：{err}"),
         }
@@ -1092,7 +1534,7 @@ impl Plugin for ClapHostedPlugin {
 
     fn set_pitch_bend_range(&mut self, semitones: f32) {
         self.pitch_bend_range = if semitones.is_finite() && semitones > 0.0 {
-            semitones.clamp(0.01, 24.0)
+            semitones.clamp(0.01, 48.0)
         } else {
             2.0
         };
@@ -1110,11 +1552,58 @@ impl Plugin for ClapHostedPlugin {
         }
     }
 
+    fn sidechain_channels(&self) -> u8 {
+        self.sidechain_ch
+    }
+
     fn process(
         &mut self,
-        _ctx: &ProcessContext,
+        ctx: &ProcessContext,
         audio: &mut [&mut [f32]],
         events: &[TimedMidiEvent],
+    ) {
+        self.process_internal(ctx, audio, events, None);
+    }
+
+    fn process_with_sidechain(
+        &mut self,
+        ctx: &ProcessContext,
+        audio: &mut [&mut [f32]],
+        events: &[TimedMidiEvent],
+        key: Option<&[&[f32]]>,
+    ) {
+        self.process_internal(ctx, audio, events, key);
+    }
+
+    fn save_state(&self) -> Vec<u8> {
+        // 状态存取同样是主线程专属（KR-106 会核对），派发过去执行。
+        let instance = SharedInstance(Arc::clone(&*self.instance));
+        crate::dispatch::on_main_thread(move || save_state_here(&instance)).unwrap_or_default()
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> Result<(), PluginError> {
+        let instance = SharedInstance(Arc::clone(&*self.instance));
+        let state = state.to_vec();
+        crate::dispatch::on_main_thread(move || load_state_here(&instance, &state))
+            .unwrap_or_else(|_| Err(PluginError::InvalidState("主线程已退出".into())))
+    }
+
+    fn take_param_changes(&mut self) -> Vec<(ParamId, f32)> {
+        std::mem::take(&mut self.pending)
+    }
+
+    fn latency_samples(&self) -> usize {
+        self.latency
+    }
+}
+
+impl ClapHostedPlugin {
+    fn process_internal(
+        &mut self,
+        ctx: &ProcessContext,
+        audio: &mut [&mut [f32]],
+        events: &[TimedMidiEvent],
+        key: Option<&[&[f32]]>,
     ) {
         let frames = audio.first().map_or(0, |c| c.len());
         if frames == 0 || audio.len() < ENGINE_CHANNELS {
@@ -1243,6 +1732,25 @@ impl Plugin for ClapHostedPlugin {
                 self.in_buf[i][..frames].copy_from_slice(&audio[i][..frames]);
             }
         }
+        if !self.sc_buf.is_empty() {
+            if self.sc_buf[0].len() < frames {
+                for ch in self.sc_buf.iter_mut() {
+                    ch.resize(frames, 0.0);
+                }
+            }
+            for ch in self.sc_buf.iter_mut() {
+                ch[..frames].fill(0.0);
+            }
+            if let Some(key) = key {
+                let key_ch = key.len();
+                for (ci, ch) in self.sc_buf.iter_mut().enumerate() {
+                    if let Some(src) = key.get(ci).or_else(|| (key_ch == 1).then(|| &key[0])) {
+                        let n = frames.min(src.len());
+                        ch[..n].copy_from_slice(&src[..n]);
+                    }
+                }
+            }
+        }
         for ch in self.out_buf.iter_mut() {
             ch[..frames].fill(0.0);
         }
@@ -1253,6 +1761,8 @@ impl Plugin for ClapHostedPlugin {
             in_ports,
             out_ports,
             in_buf,
+            sc_buf,
+            sidechain_ch,
             out_buf,
             in_events,
             out_events,
@@ -1261,30 +1771,86 @@ impl Plugin for ClapHostedPlugin {
             ..
         } = self;
 
-        let in_audio = in_ports.with_input_buffers([AudioPortBuffer {
-            latency: 0,
-            channels: AudioPortBufferType::f32_input_only(
-                in_buf.iter_mut().map(|b| InputChannel::constant(b)),
-            ),
-        }]);
         let mut out_audio = out_ports.with_output_buffers([AudioPortBuffer {
             latency: 0,
             channels: AudioPortBufferType::f32_output_only(
-                out_buf.iter_mut().map(|b| b.as_mut_slice()),
+                out_buf.iter_mut().map(|b| &mut b[..frames]),
             ),
         }]);
 
         let input_events = in_events.as_input();
         let mut output_events = out_events.as_output();
 
-        let result = started.process(
-            &in_audio,
-            &mut out_audio,
-            &input_events,
-            &mut output_events,
-            None,
-            None,
-        );
+        let mut flags = TransportFlags::HAS_TEMPO
+            | TransportFlags::HAS_BEATS_TIMELINE
+            | TransportFlags::HAS_SECONDS_TIMELINE
+            | TransportFlags::HAS_TIME_SIGNATURE;
+        if ctx.playing {
+            flags |= TransportFlags::IS_PLAYING;
+        }
+        if ctx.looping && ctx.loop_end_ppq > ctx.loop_start_ppq {
+            flags |= TransportFlags::IS_LOOP_ACTIVE;
+        }
+        let song_pos_seconds = if ctx.sample_rate > 0.0 {
+            ctx.sample_position as f64 / ctx.sample_rate
+        } else {
+            0.0
+        };
+        let transport = TransportEvent {
+            header: EventHeader::new_core(0, EventFlags::empty()),
+            flags,
+            song_pos_beats: BeatTime::from_float(ctx.ppq_position),
+            song_pos_seconds: SecondsTime::from_float(song_pos_seconds),
+            tempo: ctx.tempo,
+            tempo_inc: 0.0,
+            loop_start_beats: BeatTime::from_float(ctx.loop_start_ppq),
+            loop_end_beats: BeatTime::from_float(ctx.loop_end_ppq),
+            loop_start_seconds: SecondsTime::from_float(0.0),
+            loop_end_seconds: SecondsTime::from_float(0.0),
+            bar_start: BeatTime::from_float(ctx.bar_start_ppq),
+            bar_number: ctx.bar_number,
+            time_signature_numerator: u16::from(ctx.time_sig_num.max(1)),
+            time_signature_denominator: u16::from(ctx.time_sig_den.max(1)),
+        };
+        let steady = self.steady_time as u64;
+        self.steady_time = self.steady_time.saturating_add(frames as i64);
+
+        let result = if *sidechain_ch > 0 && !sc_buf.is_empty() {
+            let in_audio = in_ports.with_input_buffers([in_buf, sc_buf].into_iter().map(|bufs| {
+                AudioPortBuffer {
+                    latency: 0,
+                    channels: AudioPortBufferType::f32_input_only(
+                        bufs.iter_mut()
+                            .map(|b| InputChannel::constant(&mut b[..frames])),
+                    ),
+                }
+            }));
+            started.process(
+                &in_audio,
+                &mut out_audio,
+                &input_events,
+                &mut output_events,
+                Some(steady),
+                Some(&transport),
+            )
+        } else {
+            let in_audio = in_ports.with_input_buffers([AudioPortBuffer {
+                latency: 0,
+                channels: AudioPortBufferType::f32_input_only(
+                    in_buf
+                        .iter_mut()
+                        .map(|b| InputChannel::constant(&mut b[..frames])),
+                ),
+            }]);
+            started.process(
+                &in_audio,
+                &mut out_audio,
+                &input_events,
+                &mut output_events,
+                Some(steady),
+                Some(&transport),
+            )
+        };
 
         // ---- 写回 ----
         if result.is_ok() {
@@ -1311,22 +1877,5 @@ impl Plugin for ClapHostedPlugin {
                 pending.push((meta.id.clone(), e.value() as f32));
             }
         }
-    }
-
-    fn save_state(&self) -> Vec<u8> {
-        // 状态存取同样是主线程专属（KR-106 会核对），派发过去执行。
-        let instance = SharedInstance(Arc::clone(&*self.instance));
-        crate::dispatch::on_main_thread(move || save_state_here(&instance)).unwrap_or_default()
-    }
-
-    fn load_state(&mut self, state: &[u8]) -> Result<(), PluginError> {
-        let instance = SharedInstance(Arc::clone(&*self.instance));
-        let state = state.to_vec();
-        crate::dispatch::on_main_thread(move || load_state_here(&instance, &state))
-            .unwrap_or_else(|_| Err(PluginError::InvalidState("主线程已退出".into())))
-    }
-
-    fn take_param_changes(&mut self) -> Vec<(ParamId, f32)> {
-        std::mem::take(&mut self.pending)
     }
 }

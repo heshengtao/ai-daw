@@ -1067,7 +1067,13 @@ fn run_master_job(
         return Ok("已取消".into());
     }
 
-    land_master_audio(app, &project, processed, channels, &report)
+    land_master_audio(app, &project, processed, channels, &report).map(|(_, msg)| msg)
+}
+
+pub(crate) struct MasterTrackOutput {
+    pub path: String,
+    pub message: String,
+    pub report: ai_daw_mastering::MasterReport,
 }
 
 /// 母带链跑完之后「写文件 + 进素材缓存 + 落成一条新音频轨」。
@@ -1081,7 +1087,7 @@ fn land_master_audio(
     processed: Vec<f32>,
     channels: usize,
     report: &ai_daw_mastering::MasterReport,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let state = app.state::<Arc<AppState>>();
     let frames = processed.len() / channels;
     let seconds = frames as f64 / MASTER_SAMPLE_RATE as f64;
@@ -1110,7 +1116,7 @@ fn land_master_audio(
             start: 0.0,
             length,
             source: AudioSource {
-                path,
+                path: path.clone(),
                 offset_frames: 0,
                 frames: Some(frames as u64),
                 rate: 1.0,
@@ -1120,7 +1126,7 @@ fn land_master_audio(
         },
     );
 
-    Ok(format!(
+    let message = format!(
         "母带完成：{:.1} → {:.1} LUFS，真峰值 {:.1} dBTP{}",
         report.input_lufs,
         report.output_lufs,
@@ -1130,7 +1136,8 @@ fn land_master_audio(
         } else {
             String::new()
         }
-    ))
+    );
+    Ok((path, message))
 }
 
 /// **同步母带**：渲染 → 母带链 → 落成一条新音频轨（MCP 的 `as_track=true` 用）。
@@ -1140,7 +1147,7 @@ fn land_master_audio(
 pub(crate) fn master_to_track(
     app: &crate::tauri_api::AppHandle,
     options: &ai_daw_mastering::MasterOptions,
-) -> Result<String, String> {
+) -> Result<MasterTrackOutput, String> {
     let state = app.state::<Arc<AppState>>();
     let inputs = crate::commands::render_inputs(&state);
     let project = inputs.project.clone();
@@ -1150,7 +1157,12 @@ pub(crate) fn master_to_track(
         ai_daw_mastering::master(buffer.data(), channels, MASTER_SAMPLE_RATE as f64, options)
             .map_err(|e| e.to_string())?;
     drop(buffer);
-    land_master_audio(app, &project, processed, channels, &report)
+    let (path, message) = land_master_audio(app, &project, processed, channels, &report)?;
+    Ok(MasterTrackOutput {
+        path,
+        message,
+        report,
+    })
 }
 
 /// AI 产出的文件路径：应用数据目录 `local-ai/<kind>-<epochms>.wav`。

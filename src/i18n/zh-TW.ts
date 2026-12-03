@@ -2100,6 +2100,8 @@ const zhTW: Record<string, string> = {
   "drive.note": "軟削波失真 · 驅動 / 音色 / 混合",
   "eq.name": "均衡",
   "eq.note": "兩段 EQ（低頻 / 高頻）· 中性位置不染色",
+  "parametricEq.name": "參數均衡器",
+  "parametricEq.note": "6 段 64 位元參數均衡器（HPF + 低架 + 雙峰 + 高架 + LPF）",
   "compressor.name": "壓縮器",
   "compressor.note": "立體聲聯動壓縮 · 0 延遲 · 可接側鏈（讓一條軌給人聲讓路）",
   "limiter.name": "限幅器",

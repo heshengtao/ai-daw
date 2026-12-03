@@ -83,6 +83,11 @@ fn busy_flag() -> &'static AtomicBool {
     BUSY.get_or_init(|| AtomicBool::new(false))
 }
 
+/// 当前是否有转谱 / 抓歌词任务正在运行。
+pub(crate) fn busy() -> bool {
+    busy_flag().load(Ordering::SeqCst)
+}
+
 /// 转谱互斥的守卫（离开作用域自动放开，线程 panic 也不会把按钮永久禁掉）。
 ///
 /// 抓歌词共用同一把：两者都起一次性引擎进程，同时跑会把显存吃干净。

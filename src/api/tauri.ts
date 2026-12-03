@@ -916,9 +916,11 @@ export function exportAudio(
   format: ExportFormat,
   sampleRate = 44100,
   bitrateKbps?: number,
+  bitDepth?: "16" | "24" | "32f",
+  dither?: boolean,
 ): Promise<string> {
   if (mockEnabled()) return Promise.resolve(mockApi.exportAudio(path));
-  return invoke<string>("export_audio", { path, sampleRate, format, bitrateKbps });
+  return invoke<string>("export_audio", { path, sampleRate, format, bitrateKbps, bitDepth, dither });
 }
 
 /**

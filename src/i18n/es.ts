@@ -2100,6 +2100,8 @@ const es: Record<string, string> = {
   "drive.note": "Distorsión de recorte suave · saturación / tono / mezcla",
   "eq.name": "EQ",
   "eq.note": "EQ de dos bandas (graves / agudos) · transparente en plano",
+  "parametricEq.name": "EQ Paramétrico",
+  "parametricEq.note": "EQ paramétrico de 6 bandas y 64 bits (HPF + Low Shelf + 2×Peak + High Shelf + LPF)",
   "compressor.name": "Compresor",
   "compressor.note": "Compresión estéreo vinculada · latencia cero · lista para sidechain (bajar una pista respecto a otra)",
   "limiter.name": "Limitador",

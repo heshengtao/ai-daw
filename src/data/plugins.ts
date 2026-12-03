@@ -70,6 +70,8 @@ export const CHORUS_ID = "builtin.chorus";
 export const DRIVE_ID = "builtin.drive";
 /** 内置两段 EQ 的插件 id（与引擎 `BUILTIN_EQ` 一致）。 */
 export const EQ_ID = "builtin.eq";
+/** 内置 6 段参数均衡器的插件 id（与引擎 `BUILTIN_PARAMETRIC_EQ` 一致）。 */
+export const PARAMETRIC_EQ_ID = "builtin.parametric_eq";
 /** 内置压缩器的插件 id（与引擎 `BUILTIN_COMPRESSOR` 一致）。 */
 export const COMPRESSOR_ID = "builtin.compressor";
 /** 内置限幅器的插件 id（与引擎 `BUILTIN_LIMITER` 一致）。 */
@@ -405,6 +407,16 @@ export const BUILTIN_PLUGINS: PluginInfo[] = [
     note: "eq.note",
   },
   {
+    id: PARAMETRIC_EQ_ID,
+    name: "parametricEq.name",
+    kind: "effect",
+    category: "pluginCategory.builtinEffect",
+    builtin: true,
+    loadable: true,
+    tags: ["eq", "parametric", "filter", "hpf", "lpf", "均衡", "参数均衡"],
+    note: "parametricEq.note",
+  },
+  {
     id: COMPRESSOR_ID,
     name: "compressor.name",
     kind: "effect",
@@ -441,6 +453,16 @@ export interface ParamSpec {
   digits?: number;
   /** 是否可自动化（缺省视为可自动化）。外部插件由后端 `ParamInfo` 给出。 */
   automatable?: boolean;
+  /** 参数所属分组/模块路径。 */
+  group?: string;
+  /** 离散档数（`1` = 开关，`n` = `n+1` 档）。 */
+  stepCount?: number;
+  /** 离散/枚举档位显示名。 */
+  valueLabels?: string[];
+  /** 是否为旁通开关。 */
+  isBypass?: boolean;
+  /** 是否隐藏参数。 */
+  isHidden?: boolean;
 }
 
 /**
@@ -677,6 +699,30 @@ export const LIMITER_PARAMS: ParamSpec[] = [
   { id: "lookahead", name: "前瞻", min: 1, max: 10, step: 0.1, default: 5, digits: 1, unit: " ms" },
 ];
 
+/** 内置 6 段参数均衡器的参数表（与 `crates/effects/src/parametric_eq.rs` 一致）。 */
+export const PARAMETRIC_EQ_PARAMS: ParamSpec[] = [
+  { id: "hpf_on", name: "HPF On", min: 0, max: 1, step: 1, default: 0, digits: 0, stepCount: 2, group: "HPF" },
+  { id: "hpf_freq", name: "HPF Freq", min: 20, max: 500, step: 1, default: 80, digits: 0, unit: "Hz", group: "HPF" },
+  { id: "hpf_q", name: "HPF Q", min: 0.5, max: 4, step: 0.01, default: 0.707, digits: 2, unit: "Q", group: "HPF" },
+  { id: "low_freq", name: "Low Freq", min: 40, max: 500, step: 1, default: 100, digits: 0, unit: "Hz", group: "Low Shelf" },
+  { id: "low_gain", name: "Low Gain", min: -18, max: 18, step: 0.1, default: 0, digits: 1, unit: "dB", group: "Low Shelf" },
+  { id: "low_q", name: "Low Q", min: 0.4, max: 2, step: 0.01, default: 0.707, digits: 2, unit: "Q", group: "Low Shelf" },
+  { id: "mid1_freq", name: "Mid 1 Freq", min: 100, max: 4000, step: 1, default: 500, digits: 0, unit: "Hz", group: "Mid 1" },
+  { id: "mid1_gain", name: "Mid 1 Gain", min: -18, max: 18, step: 0.1, default: 0, digits: 1, unit: "dB", group: "Mid 1" },
+  { id: "mid1_q", name: "Mid 1 Q", min: 0.3, max: 12, step: 0.05, default: 1, digits: 2, unit: "Q", group: "Mid 1" },
+  { id: "mid2_freq", name: "Mid 2 Freq", min: 400, max: 12000, step: 1, default: 2500, digits: 0, unit: "Hz", group: "Mid 2" },
+  { id: "mid2_gain", name: "Mid 2 Gain", min: -18, max: 18, step: 0.1, default: 0, digits: 1, unit: "dB", group: "Mid 2" },
+  { id: "mid2_q", name: "Mid 2 Q", min: 0.3, max: 12, step: 0.05, default: 1, digits: 2, unit: "Q", group: "Mid 2" },
+  { id: "high_freq", name: "High Freq", min: 2000, max: 16000, step: 10, default: 8000, digits: 0, unit: "Hz", group: "High Shelf" },
+  { id: "high_gain", name: "High Gain", min: -18, max: 18, step: 0.1, default: 0, digits: 1, unit: "dB", group: "High Shelf" },
+  { id: "high_q", name: "High Q", min: 0.4, max: 2, step: 0.01, default: 0.707, digits: 2, unit: "Q", group: "High Shelf" },
+  { id: "lpf_on", name: "LPF On", min: 0, max: 1, step: 1, default: 0, digits: 0, stepCount: 2, group: "LPF" },
+  { id: "lpf_freq", name: "LPF Freq", min: 2000, max: 20000, step: 10, default: 16000, digits: 0, unit: "Hz", group: "LPF" },
+  { id: "lpf_q", name: "LPF Q", min: 0.5, max: 4, step: 0.01, default: 0.707, digits: 2, unit: "Q", group: "LPF" },
+  { id: "output_db", name: "Output", min: -18, max: 18, step: 0.1, default: 0, digits: 1, unit: "dB", group: "Output" },
+  { id: "mix", name: "Mix", min: 0, max: 1, step: 0.01, default: 1, digits: 2, unit: "%", group: "Output" },
+];
+
 /**
  * 采样内置乐器的参数表。`gain` 的默认值按试听峰值校准，与 Rust 侧
  * `Kind::default_gain()` 必须一致；`tone` 是一阶低通，1 = 旁通。
@@ -733,6 +779,7 @@ export const BUILTIN_PARAMS: Record<string, ParamSpec[]> = {
   [CHORUS_ID]: CHORUS_PARAMS,
   [DRIVE_ID]: DRIVE_PARAMS,
   [EQ_ID]: EQ_PARAMS,
+  [PARAMETRIC_EQ_ID]: PARAMETRIC_EQ_PARAMS,
   [COMPRESSOR_ID]: COMPRESSOR_PARAMS,
   [LIMITER_ID]: LIMITER_PARAMS,
 };
@@ -744,7 +791,7 @@ export const BUILTIN_PARAMS: Record<string, ParamSpec[]> = {
  * 所以「命中哪条预设」不能拿实例里存的残缺参数去比，要先补齐成这一份完整参数集。
  */
 export const EFFECT_DEFAULTS: Record<string, Record<string, number>> = Object.fromEntries(
-  [DELAY_ID, REVERB_ID, CHORUS_ID, DRIVE_ID, EQ_ID, COMPRESSOR_ID, LIMITER_ID].map((id) => [
+  [DELAY_ID, REVERB_ID, CHORUS_ID, DRIVE_ID, EQ_ID, PARAMETRIC_EQ_ID, COMPRESSOR_ID, LIMITER_ID].map((id) => [
     id,
     Object.fromEntries((BUILTIN_PARAMS[id] ?? []).map((p) => [p.id, p.default])),
   ]),

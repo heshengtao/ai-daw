@@ -37,3 +37,7 @@ src-tauri/gen/
 
 # 随包的 ONNX Runtime（npm run fetch:ort 生成，不入库）
 src-tauri/resources/ort/
+
+# 本地生成的音频/工程/分轨导出产物（不入库）
+/outputs/
+

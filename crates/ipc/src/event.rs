@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{
     AudioSource, AutomationPoint, ClipId, ClipPlacement, ClipRef, HarmonyBar, Note, NoteEdit,
-    PitchRange, PluginInstance, Section, Send, TrackId,
+    PanLaw, PitchRange, PluginInstance, Section, Send, TrackId,
 };
 
 /// 变更来源。
@@ -210,11 +210,19 @@ pub enum Event {
     },
     /// 总输出增益改变（dB）。
     MasterGainChanged { actor: Actor, gain_db: f32 },
+    /// 工程声像律改变。
+    PanLawChanged { actor: Actor, pan_law: PanLaw },
     /// 轨道发送被改写（整体替换；空 = 清空）。
     TrackSendsChanged {
         actor: Actor,
         track: TrackId,
         sends: Vec<Send>,
+    },
+    /// 轨道子混音输出总线改变（`None` = 直接送到 Master 总输出）。
+    TrackOutputChanged {
+        actor: Actor,
+        track: TrackId,
+        output: Option<TrackId>,
     },
     /// 轨道自动化被改写（整体替换某参数的曲线；`points` 为空 = 删除该车道）。
     AutomationChanged {
@@ -387,7 +395,9 @@ impl Event {
             | Event::MuteChanged { actor, .. }
             | Event::SoloChanged { actor, .. }
             | Event::MasterGainChanged { actor, .. }
+            | Event::PanLawChanged { actor, .. }
             | Event::TrackSendsChanged { actor, .. }
+            | Event::TrackOutputChanged { actor, .. }
             | Event::AutomationChanged { actor, .. }
             | Event::ParamChanged { actor, .. }
             | Event::EffectAdded { actor, .. }

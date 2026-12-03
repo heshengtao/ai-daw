@@ -87,6 +87,27 @@ pub fn parse_note_tag_key(key: &str) -> Option<(u64, u64, u64)> {
     Some((track, clip, id))
 }
 
+/// 声像律（决定中心与硬左右之间的立体声功率补偿）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanLaw {
+    /// 线性 balance：居中 = (1.0, 1.0)，硬左右为 (1.0, 0.0) / (0.0, 1.0)。
+    #[default]
+    Linear,
+    /// 等功率 -3 dB：居中 ≈ 0.7071，总功率恒定，硬左右为 1.0。
+    EqualPower3db,
+    /// 等功率 -4.5 dB（折衷折返曲线）：居中 ≈ 0.5946。
+    EqualPower45db,
+    /// 补偿型等功率 0 dB：居中 = (1.0, 1.0)，硬左右 ≈ +3 dB（1.4142）。
+    EqualPower0db,
+}
+
+impl PanLaw {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Linear)
+    }
+}
+
 /// 工程：领域聚合根。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
@@ -97,6 +118,9 @@ pub struct Project {
     /// 主总线插入链（总加之后、master 推子之前处理）。空时不写进 JSON。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub master_effects: Vec<PluginInstance>,
+    /// 混音台声像律；默认 `Linear`（居中单位增益），为默认时不写进 JSON。
+    #[serde(default, skip_serializing_if = "PanLaw::is_default")]
+    pub pan_law: PanLaw,
     /// 小节和弦表。空时不写进 JSON（旧工程形状不变）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub harmony: Vec<HarmonyBar>,
@@ -117,6 +141,7 @@ impl Project {
             tracks: vec![],
             master: MixerChannel::default(),
             master_effects: vec![],
+            pan_law: PanLaw::default(),
             harmony: vec![],
             sections: vec![],
             note_tags: BTreeMap::new(),
@@ -282,6 +307,7 @@ mod tests {
         let mut p = Project::new("demo");
         p.tracks.push(Track {
             meta: None,
+            output: None,
             id: TrackId(1),
             name: "Lead".into(),
             instrument: None,
@@ -355,6 +381,7 @@ mod tests {
         let mut p = Project::new("demo");
         p.tracks.push(Track {
             meta: None,
+            output: None,
             id: TrackId(1),
             name: "Lead".into(),
             instrument: None,
@@ -380,6 +407,7 @@ mod tests {
         let mut p = Project::new("t");
         p.tracks.push(Track {
             meta: None,
+            output: None,
             id: TrackId(7),
             name: "Lead".into(),
             instrument: None,
@@ -436,6 +464,7 @@ mod tests {
         let mut p = Project::new("t");
         p.tracks.push(Track {
             meta: None,
+            output: None,
             id: TrackId(1),
             name: "Bus".into(),
             instrument: None,

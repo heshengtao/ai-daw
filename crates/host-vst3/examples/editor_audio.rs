@@ -74,6 +74,7 @@ fn main() {
                     block_size: BLOCK,
                     tempo: 120.0,
                     playing: true,
+                    ..ProcessContext::default()
                 };
                 let mut left = vec![0.0f32; BLOCK];
                 let mut right = vec![0.0f32; BLOCK];

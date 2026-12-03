@@ -1,4 +1,4 @@
-use crate::{ParamId, ParamInfo, PluginDescriptor, PluginError, TimedMidiEvent};
+use crate::{FactoryPreset, ParamId, ParamInfo, PluginDescriptor, PluginError, TimedMidiEvent};
 
 /// 每次 `process` 的上下文。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -7,6 +7,35 @@ pub struct ProcessContext {
     pub block_size: usize,
     pub tempo: f64,
     pub playing: bool,
+    pub time_sig_num: u8,
+    pub time_sig_den: u8,
+    pub ppq_position: f64,
+    pub bar_start_ppq: f64,
+    pub bar_number: i32,
+    pub sample_position: i64,
+    pub looping: bool,
+    pub loop_start_ppq: f64,
+    pub loop_end_ppq: f64,
+}
+
+impl Default for ProcessContext {
+    fn default() -> Self {
+        Self {
+            sample_rate: 48_000.0,
+            block_size: 256,
+            tempo: 120.0,
+            playing: false,
+            time_sig_num: 4,
+            time_sig_den: 4,
+            ppq_position: 0.0,
+            bar_start_ppq: 0.0,
+            bar_number: 0,
+            sample_position: 0,
+            looping: false,
+            loop_start_ppq: 0.0,
+            loop_end_ppq: 0.0,
+        }
+    }
 }
 
 /// 统一的插件接口：内置合成器与外部宿主插件都实现它。
@@ -103,6 +132,11 @@ pub trait Plugin: Send {
         None
     }
 
+    /// 插件自身引入的处理延迟（采样数，用于宿主插件延迟补偿 PDC）。默认 0。
+    fn latency_samples(&self) -> usize {
+        0
+    }
+
     /// 在**丢弃宿主之前**把音频处理停掉（默认无需处理）。
     ///
     /// 宿主重建播放器时会把实例「搬」到新播放器复用（保住插件状态与已打开的界面窗口）。
@@ -116,6 +150,23 @@ pub trait Plugin: Send {
     /// 窗口）。但占位不是真插件：启动时会话先带着**空目录**恢复一次，届时外部插件只能建成
     /// 占位；目录扫描完成后再重建时若复用这个占位，真插件就永远建不出来——实例没建出来，
     /// 「槽位 → 编辑器句柄」也就登记不上，界面点「打开」只会报「这个槽位没有可打开的插件界面」。
+    /// 把参数的内部数值格式化成人类可读文本（如 `"12.5 ms"` / `"LowPass"`）；不支持则返回 `None`。
+    fn format_param(&self, _id: &ParamId, _value: f32) -> Option<String> {
+        None
+    }
+
+    /// 列出插件自带的出厂预设（第三方 VST3 程序表 / CLAP / AU 出厂预设）。
+    fn factory_presets(&self) -> Vec<FactoryPreset> {
+        Vec::new()
+    }
+
+    /// 按 `factory_presets()` 返回的 `index` 加载一条出厂预设。
+    fn load_factory_preset(&mut self, _index: usize) -> Result<(), PluginError> {
+        Err(PluginError::OperationFailed(
+            "this plugin does not support factory presets".into(),
+        ))
+    }
+
     /// 所以占位**不参与复用**，每次按当前注册表现建。
     fn is_placeholder(&self) -> bool {
         false
@@ -141,14 +192,7 @@ mod tests {
             }
         }
         fn params(&self) -> Vec<crate::ParamInfo> {
-            vec![crate::ParamInfo {
-                id: "gain".into(),
-                name: "Gain".into(),
-                min: 0.0,
-                max: 1.0,
-                default: 1.0,
-                automatable: true,
-            }]
+            vec![crate::ParamInfo::basic("gain", "Gain", 0.0, 1.0, 1.0, true)]
         }
         fn get_param(&self, id: &crate::ParamId) -> Option<f32> {
             (id.0 == "gain").then_some(self.gain)
@@ -193,6 +237,7 @@ mod tests {
             block_size: 2,
             tempo: 120.0,
             playing: true,
+            ..ProcessContext::default()
         };
         // The host pre-fills the planes with the incoming signal.
         let mut left = [1.0f32, -2.0];

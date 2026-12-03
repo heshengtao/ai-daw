@@ -2100,6 +2100,8 @@ const ko: Record<string, string> = {
   "drive.note": "소프트 클립 디스토션 · 드라이브 / 톤 / 믹스",
   "eq.name": "EQ",
   "eq.note": "2밴드 EQ (저음 / 고음) · 플랫일 때 투명",
+  "parametricEq.name": "파라메트릭 EQ",
+  "parametricEq.note": "6밴드 64비트 파라메트릭 EQ (HPF + 로우 셸프 + 2×피크 + 하이 셸프 + LPF)",
   "compressor.name": "컴프레서",
   "compressor.note": "스테레오 연동 컴프레션 · 제로 레이턴시 · 사이드체인 지원(한 트랙을 다른 트랙으로 덕킹)",
   "limiter.name": "리미터",

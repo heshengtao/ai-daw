@@ -135,6 +135,7 @@
 - **管弦乐 keyswitch**：同上；不同音色库键位不同，务必按手册。
 - **触后揉弦**：`at:<通道>` 曲线（或 MPE + 逐音通道）。
 - **音色切换**：`ProgramChange` 事件，或插件参数自动化（`inst:<param>`）。
+- **多点弯音包络**：在音符 `expr.points` 传入 `[{"beat":<相对起音拍>,"cents":<音分>}, ...]`，可与 `expr.vibrato` 叠加（见 `note.md`）；若与 `bend`/`bend_to` 共用，`points` 优先，适合先推音、保持、再揉、再回落（unison bend / pre-bend release 等复杂吉他技法）。
 
 ## 不要做的事
 

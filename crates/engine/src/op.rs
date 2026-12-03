@@ -185,10 +185,22 @@ fn describe_one(project: &Project, command: &Command) -> (String, Option<String>
         Command::SetMasterGain(gain_db) => {
             ("set_master_gain", None, vec![num("db", *gain_db as f64)])
         }
+        Command::SetPanLaw(pan_law) => (
+            "set_pan_law",
+            None,
+            vec![text("pan_law", format!("{pan_law:?}"))],
+        ),
         Command::SetSends { track, sends } => (
             "set_sends",
             track_name(project, *track),
             vec![num("count", sends.len() as f64)],
+        ),
+        Command::SetTrackOutput { track, output } => (
+            "set_track_output",
+            track_name(project, *track),
+            output
+                .map(|id| vec![num("output", id.0 as f64)])
+                .unwrap_or_default(),
         ),
         Command::SetAutomation {
             track,

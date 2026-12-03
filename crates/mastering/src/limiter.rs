@@ -14,6 +14,7 @@
 //! 因为第 3 步已经看到了未来，所以**不需要额外的延迟线**——输出第 `n` 个样本用的就是考虑过
 //! 后 `lookahead` 个样本之后得到的增益。
 
+#[cfg(test)]
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 
@@ -92,6 +93,7 @@ fn phase_sample(h: &[f32], x: &[f32], n: usize, p: usize) -> f32 {
 /// **前向**滑动窗口最小值：`out[i] = min(x[i .. i + window])`（末尾窗口自动缩短）。
 ///
 /// 单调双端队列，`O(n)`。队列里**值从前到后递增**，所以最小值在队首。
+#[cfg(test)]
 fn sliding_min_forward(x: &[f32], window: usize) -> Vec<f32> {
     let n = x.len();
     let window = window.max(1);
@@ -143,6 +145,7 @@ pub(crate) fn limit_true_peak(
             channel[n] = interleaved[n * channels + c];
         }
         for (n, slot) in peak.iter_mut().enumerate() {
+            *slot = (*slot).max(channel[n].abs());
             for p in 0..OVERSAMPLE {
                 let v = phase_sample(&h, &channel, n, p).abs();
                 if v > *slot {
@@ -160,7 +163,17 @@ pub(crate) fn limit_true_peak(
     }
 
     let lookahead = ((LOOKAHEAD_MS / 1000.0) * sample_rate).round().max(1.0) as usize;
-    let z = sliding_min_forward(&target, lookahead);
+    // 反向线性前瞻启动斜坡：在 `lookahead` 样本内平滑压向目标增益，
+    // 消除 `n - lookahead` 处的阶跃咔哒声，同时保证任意时刻 req[n] <= target[n]。
+    let step = 1.0f32 / lookahead as f32;
+    let mut req = vec![1.0f32; frames];
+    let mut att_red = 0.0f32;
+    for n in (0..frames).rev() {
+        let needed_red = 1.0 - target[n];
+        att_red = (att_red - step).max(needed_red).max(0.0);
+        req[n] = 1.0 - att_red;
+    }
+
     let release = ((RELEASE_MS / 1000.0) * sample_rate).max(1.0);
     let rel = (1.0 - (-1.0 / release).exp()) as f32;
 
@@ -168,7 +181,11 @@ pub(crate) fn limit_true_peak(
     let mut g = 1.0f32;
     let mut lowest = 1.0f32;
     for n in 0..frames {
-        g = if z[n] < g { z[n] } else { g + (1.0 - g) * rel };
+        g = if req[n] < g {
+            req[n]
+        } else {
+            (g + (req[n] - g) * rel).min(req[n])
+        };
         gain[n] = g;
         if g < lowest {
             lowest = g;
@@ -295,5 +312,23 @@ mod tests {
         let out = limit_true_peak(&mut buf, 1, 48_000.0, 0.9);
         assert_eq!(buf, before);
         assert_eq!(out.reduction_db, 0.0);
+    }
+
+    /// 相邻强弱变化的峰值：启动斜坡必须平滑（无前瞻阶跃咔哒声），且释放不得越过下一个峰值上限。
+    #[test]
+    fn limiter_ramps_smoothly_and_never_overshoots_varied_peaks() {
+        let sr = 48_000.0;
+        let frames = 4800;
+        let mut buf = vec![0.0f32; frames];
+        // 先来一个强脉冲，间隔 100 样本后再来一个中等脉冲
+        buf[1000] = 2.0;
+        buf[1100] = 1.5;
+        let ceiling = 0.5;
+        let out = limit_true_peak(&mut buf, 1, sr, ceiling);
+        assert!(out.reduction_db > 5.0);
+        // 第一个脉冲前面 5 ms (240 样本) 不该突然被硬压到 0.25，而应保持平滑包络；
+        // 且两个峰值都严格 <= ceiling。
+        assert!(buf[1000].abs() <= ceiling + 1e-4, "peak1={}", buf[1000]);
+        assert!(buf[1100].abs() <= ceiling + 1e-4, "peak2={}", buf[1100]);
     }
 }

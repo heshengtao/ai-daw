@@ -128,6 +128,7 @@ fn exercise(format: &str) {
         block_size: 512,
         tempo: 120.0,
         playing: true,
+        ..ProcessContext::default()
     };
     let events = [TimedMidiEvent {
         frame: 0,
@@ -245,6 +246,7 @@ fn clap_lifecycle_follows_thread_rules() {
         block_size: 512,
         tempo: 120.0,
         playing: true,
+        ..ProcessContext::default()
     };
     let events = [TimedMidiEvent {
         frame: 0,
@@ -313,6 +315,7 @@ fn clap_instance_can_be_reused_across_a_rebuild() {
             block_size: 512,
             tempo: 120.0,
             playing: true,
+            ..ProcessContext::default()
         };
         let events = [TimedMidiEvent {
             frame: 0,
@@ -350,6 +353,7 @@ fn clap_instance_can_be_reused_across_a_rebuild() {
             block_size: 512,
             tempo: 120.0,
             playing: true,
+            ..ProcessContext::default()
         };
         let events = [TimedMidiEvent {
             frame: 0,
@@ -410,6 +414,7 @@ fn audio_thread_is_learned_from_the_processing_thread() {
             block_size: 256,
             tempo: 120.0,
             playing: true,
+            ..ProcessContext::default()
         };
         let mut l = [0.0f32; 256];
         let mut r = [0.0f32; 256];

@@ -9,7 +9,10 @@
 //! - **CLAP**：插件的 GUI 扩展支持「浮动窗口」——窗口完全由插件自己创建与管理，宿主只需
 //!   `create` + `show`，然后定期泵它的主线程回调。
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
+
+use ai_daw_plugin_api::{FactoryPreset, ParamId};
 
 use crate::clap::{ClapEditorHandle, ClapGuiWindow};
 use crate::error::HostError;
@@ -59,13 +62,53 @@ impl EditorHandle {
     /// 抢救不到状态，也不能让整个界面命令跟着卡死。
     pub fn save_state(&self) -> Vec<u8> {
         match self {
-            EditorHandle::Vst3(handle) => match lock_plugin(handle, STATE_LOCK_TIMEOUT) {
+            EditorHandle::Vst3(handle) => match lock_vst3(handle, STATE_LOCK_TIMEOUT) {
                 Some(plugin) => plugin.save_state().unwrap_or_default(),
                 None => Vec::new(),
             },
             EditorHandle::Clap(handle) => handle.save_state(),
             #[cfg(target_os = "macos")]
             EditorHandle::Au(handle) => handle.save_state(),
+        }
+    }
+
+    /// 格式化参数显示值（委托对应格式后端）。
+    pub fn format_param(&self, id: &ParamId, value: f32) -> Option<String> {
+        match self {
+            EditorHandle::Vst3(handle) => handle.format_param(id, value),
+            EditorHandle::Clap(handle) => handle.format_param(id, value),
+            #[cfg(target_os = "macos")]
+            EditorHandle::Au(handle) => handle.format_param(id, value),
+        }
+    }
+
+    /// 枚举插件自报的出厂预设。
+    pub fn factory_presets(&self) -> Vec<FactoryPreset> {
+        match self {
+            EditorHandle::Vst3(handle) => handle.factory_presets(),
+            EditorHandle::Clap(handle) => handle.factory_presets(),
+            #[cfg(target_os = "macos")]
+            EditorHandle::Au(handle) => handle.factory_presets(),
+        }
+    }
+
+    /// 加载指定索引的出厂预设。
+    pub fn load_factory_preset(&self, index: usize) -> Result<(), HostError> {
+        match self {
+            EditorHandle::Vst3(handle) => handle.load_factory_preset(index),
+            EditorHandle::Clap(handle) => handle.load_factory_preset(index),
+            #[cfg(target_os = "macos")]
+            EditorHandle::Au(handle) => handle.load_factory_preset(index),
+        }
+    }
+
+    /// 读取所有参数的当前值。
+    pub fn read_params(&self) -> BTreeMap<String, f32> {
+        match self {
+            EditorHandle::Vst3(handle) => handle.read_params(),
+            EditorHandle::Clap(handle) => handle.read_params(),
+            #[cfg(target_os = "macos")]
+            EditorHandle::Au(handle) => handle.read_params(),
         }
     }
 
@@ -99,7 +142,7 @@ impl EditorHandle {
         let before = crate::native_window::snapshot();
         let kind = match self {
             EditorHandle::Vst3(handle) => {
-                if let Some(plugin) = lock_plugin(handle, Duration::from_millis(500)) {
+                if let Some(plugin) = lock_vst3(handle, Duration::from_millis(500)) {
                     if !plugin.has_editor() {
                         return Err(HostError::NoEditor);
                     }
@@ -130,7 +173,7 @@ impl EditorHandle {
 ///
 /// 音频线程每块都会短暂持锁；插件线程可能正卡在插件自己的调用里一直不放锁。调用方（界面命令、
 /// 状态抢救）都不能因此挂住——等不到就跳过这一次，下一拍再来。
-fn lock_plugin<'a>(
+pub(crate) fn lock_vst3<'a>(
     handle: &'a Vst3EditorHandle,
     timeout: Duration,
 ) -> Option<std::sync::MutexGuard<'a, vst3_host::Plugin>> {

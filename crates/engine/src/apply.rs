@@ -41,6 +41,7 @@ pub fn apply(project: &mut Project, event: &Event) {
                 clips: vec![],
                 mixer: MixerChannel::default(),
                 sends: vec![],
+                output: None,
                 automation: vec![],
             };
             match at {
@@ -53,6 +54,12 @@ pub fn apply(project: &mut Project, event: &Event) {
         }
         Event::TrackRemoved { id, .. } => {
             project.tracks.retain(|t| t.id != *id);
+            for t in project.tracks.iter_mut() {
+                if t.output == Some(*id) {
+                    t.output = None;
+                }
+                t.sends.retain(|s| s.target != *id);
+            }
             project.remove_track_note_tags(*id);
         }
         Event::TrackRenamed { track, name, .. } => {
@@ -389,6 +396,9 @@ pub fn apply(project: &mut Project, event: &Event) {
         Event::MasterGainChanged { gain_db, .. } => {
             project.master.gain_db = MixerChannel::normalize_gain_db(*gain_db);
         }
+        Event::PanLawChanged { pan_law, .. } => {
+            project.pan_law = *pan_law;
+        }
         Event::TrackSendsChanged { track, sends, .. } => {
             if let Some(t) = project.track_mut(*track) {
                 // 防御：手写 JSON / 旧工程也可能带来越界增益；自发送没有意义，丢掉。
@@ -397,6 +407,11 @@ pub fn apply(project: &mut Project, event: &Event) {
                     .filter(|s| s.target != *track)
                     .map(|s| s.normalize())
                     .collect();
+            }
+        }
+        Event::TrackOutputChanged { track, output, .. } => {
+            if let Some(t) = project.track_mut(*track) {
+                t.output = (*output).filter(|dst| *dst != *track);
             }
         }
         Event::AutomationChanged {

@@ -28,8 +28,8 @@ pub enum LaneTarget {
     GainDb,
     /// 轨道声像（-1..=1）。
     Pan,
-    /// MIDI 控制变化（0..=127）：逐块发给轨道乐器。延音踏板 / 调制轮 / 表情等走这里。
-    ControlChange(u8),
+    /// MIDI 控制变化（通道 0..=15，控制器 0..=127）：逐块发给轨道乐器。延音踏板 / 调制轮 / 表情等走这里。
+    ControlChange { channel: u8, controller: u8 },
     /// 通道压力 / 触后（通道 0..=15）：逐块发给轨道乐器。
     ChannelPressure(u8),
     /// 轨道的乐器参数。
@@ -47,8 +47,17 @@ impl LaneTarget {
             _ => {}
         }
         if let Some(rest) = key.strip_prefix("cc:") {
+            if let Some((ch_str, ctrl_str)) = rest.split_once(':') {
+                let channel: u8 = ch_str.parse().ok()?;
+                let controller: u8 = ctrl_str.parse().ok()?;
+                return (channel <= 15 && controller <= 127)
+                    .then_some(LaneTarget::ControlChange { channel, controller });
+            }
             let controller: u8 = rest.parse().ok()?;
-            return (controller <= 127).then_some(LaneTarget::ControlChange(controller));
+            return (controller <= 127).then_some(LaneTarget::ControlChange {
+                channel: 0,
+                controller,
+            });
         }
         if let Some(rest) = key.strip_prefix("at:") {
             let channel: u8 = rest.parse().ok()?;
@@ -150,7 +159,7 @@ pub struct ScheduledAudioClip {
 }
 
 /// 一条带音高表达的音符，供播放器在「插件不支持逐音表达」时折叠成通道弯音。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PitchSpan {
     /// MIDI 音高。
     pub note: u8,
@@ -197,17 +206,23 @@ pub struct ScheduledTrack {
     pub pitch_spans: Vec<PitchSpan>,
     /// MIDI 弯音范围（半音），来自 `TrackMeta`，缺省 2。
     pub pitch_bend_range: f32,
+    /// MPE 配置（来自 `TrackMeta`），用于帧 0 自动下发 RPN 0,6 / 0,0。
+    pub mpe: Option<crate::model::MpeConfig>,
     /// 音频片段（可能为空）。素材缺失的片段不会出现在这里（按静音处理）。
     pub audio_clips: Vec<ScheduledAudioClip>,
     /// 自动化车道（已解析参数；求值时按速度表换算拍）。
     pub lanes: Vec<ScheduledLane>,
     /// 发送（目标已解析成轨道下标）。
     pub sends: Vec<ScheduledSend>,
+    /// 子混音输出目标（轨道下标）；`None` = 直接送 Master 总输出。
+    pub output: Option<usize>,
     /// 每个效果器的侧链来源（轨道下标）；与 `effects` **一一对应**，`None` = 不接。
     ///
     /// 单独一条并行数组而不是塞进 `PluginInstance`：`PluginInstance` 里存的是 `TrackId`，
     /// 音频线程每次都要查表；这里在控制侧一次解析成下标，播放时 O(1)。
     pub effect_keys: Vec<Option<usize>>,
+    /// 仅作为侧链键触发源渲染：运行乐器/音频/效果并写侧链键，但不混入主输出/非侧链发送/电平表。
+    pub sidechain_only: bool,
 }
 
 /// 整首工程的定帧事件表：离线渲染与实时播放共用。
@@ -217,6 +232,8 @@ pub struct ScheduledEvents {
     pub tracks: Vec<ScheduledTrack>,
     /// 总输出通道（增益在播放器里作用于各轨混合之后）。
     pub master: MixerChannel,
+    /// 工程声像律（线性或等功率曲线）。
+    pub pan_law: crate::model::PanLaw,
     /// 工程内容总长度（帧），取所有片段结束位置的最大值。
     pub end_frame: u64,
     /// 构建时使用的速度，供实时播放按拍推进时复用。
@@ -302,23 +319,49 @@ impl ScheduledEvents {
         sample_rate: f64,
         assets: &dyn SampleProvider,
     ) -> Self {
+        Self::from_project_with_assets_and_sidechain_only(project, sample_rate, assets, &[])
+    }
+
+    /// 同 [`ScheduledEvents::from_project_with_assets`]，另可指定一批「仅侧链触发」轨道：
+    /// 它们照常合成并驱动下游压缩器的侧链键缓冲，但不会混入最终分轨输出。
+    pub fn from_project_with_assets_and_sidechain_only(
+        project: &Project,
+        sample_rate: f64,
+        assets: &dyn SampleProvider,
+        sidechain_only_tracks: &[TrackId],
+    ) -> Self {
         let map = TempoMap::from_transport(&project.transport);
         let to_frame = |beats: f64| (map.beats_to_seconds(beats) * sample_rate) as u64;
 
         // 把一条奏法切换展开成 MIDI 事件。
         // 简写字段（keyswitch / CC / program）与导入的消息序列都在 `messages()` 里统一；
         // keyswitch 会补一个很短的 NoteOn/NoteOff——多数音源在 NoteOn 时切换奏法。
-        let push_articulation = |events: &mut Vec<ScheduledMidi>,
+        // 同帧相位序：
+        // 0: 音符结束的音高归零（保证 reset < NoteOff）
+        // 1: NoteOff
+        // 2: 音色切换 / 奏法 keyswitch / CC / 通道弯音 / 触后（先于新音 NoteOn）
+        // 3: NoteOn
+        // 4: 起音后的逐音表达（NotePitch / NoteVolume / PolyPressure / NoteExpression）
+        const PHASE_RESET: u8 = 0;
+        const PHASE_OFF: u8 = 1;
+        const PHASE_SETUP: u8 = 2;
+        const PHASE_ON: u8 = 3;
+        const PHASE_EXPR: u8 = 4;
+
+        let push_articulation = |events: &mut Vec<(u8, ScheduledMidi)>,
                                  beat: f64,
                                  channel: u8,
                                  switch: &ArticulationSwitch| {
             for message in switch.messages() {
                 let at = (beat + f64::from(message.offset_beats)).max(0.0);
-                events.push(ScheduledMidi {
-                    frame: to_frame(at),
-                    channel: message.channel.unwrap_or(channel),
-                    event: message.event,
-                });
+                events.push((
+                    PHASE_SETUP,
+                    ScheduledMidi {
+                        frame: to_frame(at),
+                        channel: message.channel.unwrap_or(channel),
+                        event: message.event,
+                    },
+                ));
             }
         };
         let mut tempo_points: Vec<(u64, f64)> = vec![(0, map.tempo_at(0.0))];
@@ -339,7 +382,7 @@ impl ScheduledEvents {
         // 边表必须先有全部槽位，否则索引会越界。
         let mut edges: Vec<Vec<usize>> = vec![Vec::new(); project.tracks.len()];
         for track in &project.tracks {
-            let mut events = Vec::new();
+            let mut events: Vec<(u8, ScheduledMidi)> = Vec::new();
             let mut pitch_spans = Vec::new();
             let mut audio_clips = Vec::new();
             let mut note_plans: Vec<NotePlan> = Vec::new();
@@ -487,37 +530,46 @@ impl ScheduledEvents {
                     }
                 }
 
-                events.push(ScheduledMidi {
-                    frame: plan.start_frame,
-                    channel,
-                    // 只送「演奏强度」。插件各自解释它（音色 / 振幅）——这是设计如此。
-                    event: MidiEvent::NoteOn {
-                        note: note.pitch,
-                        velocity: note.velocity,
-                    },
-                });
-                // 起音压力：复音压力（逐音触后）。
-                if let Some(pressure) = note.pressure {
-                    events.push(ScheduledMidi {
+                events.push((
+                    PHASE_ON,
+                    ScheduledMidi {
                         frame: plan.start_frame,
                         channel,
-                        event: MidiEvent::PolyPressure {
+                        // 只送「演奏强度」。插件各自解释它（音色 / 振幅）——这是设计如此。
+                        event: MidiEvent::NoteOn {
                             note: note.pitch,
-                            value: pressure.min(127),
+                            velocity: note.velocity,
                         },
-                    });
+                    },
+                ));
+                // 起音压力：复音压力（逐音触后）。
+                if let Some(pressure) = note.pressure {
+                    events.push((
+                        PHASE_EXPR,
+                        ScheduledMidi {
+                            frame: plan.start_frame,
+                            channel,
+                            event: MidiEvent::PolyPressure {
+                                note: note.pitch,
+                                value: pressure.min(127),
+                            },
+                        },
+                    ));
                 }
                 // 单音音量与力度**分开发**：支持 per-note 音量的插件独立处理它，不改变音色。
                 // 默认值 127（不衰减）不需要事件。
                 if note.volume != Note::MAX_VOLUME {
-                    events.push(ScheduledMidi {
-                        frame: plan.start_frame,
-                        channel,
-                        event: MidiEvent::NoteVolume {
-                            note: note.pitch,
-                            value: note.volume,
+                    events.push((
+                        PHASE_EXPR,
+                        ScheduledMidi {
+                            frame: plan.start_frame,
+                            channel,
+                            event: MidiEvent::NoteVolume {
+                                note: note.pitch,
+                                value: note.volume,
+                            },
                         },
-                    });
+                    ));
                 }
                 // 音高表达：推弦 / 揉弦 / 滑音。展开成逐音事件；不支持逐音的插件由
                 // `Player` 折叠成通道弯音。
@@ -531,25 +583,40 @@ impl ScheduledEvents {
                         start_frame,
                         end_frame,
                         start_beat: plan.onset,
-                        expr: note.expr,
+                        expr: note.expr.clone(),
                     });
 
                     let mut points: Vec<(u64, i16)> = Vec::new();
-                    // 揉弦、以及「有实际音高变化的推弦」都需要连续采样；否则插件只会
-                    // 收到起止两点，听到的是跳变而不是滑音。
-                    let needs_ramp =
-                        note.expr.bend_time > 0.0 && note.expr.bend != note.expr.bend_to;
+                    // 揉弦、有实际音高变化的推弦、或多点曲线都需要连续采样与拐点采样。
+                    let needs_ramp = !note.expr.points.is_empty()
+                        || (note.expr.bend_time > 0.0 && note.expr.bend != note.expr.bend_to);
                     if note.expr.vibrato != 0 || needs_ramp {
                         let step = (sample_rate / EXPRESSION_CONTROL_HZ).round().max(1.0) as u64;
+                        let mut sample_frames: Vec<u64> = Vec::new();
                         let mut frame = start_frame;
-                        while frame < end_frame && points.len() + 1 < MAX_EXPRESSION_EVENTS {
+                        while frame < end_frame && sample_frames.len() + 1 < MAX_EXPRESSION_EVENTS {
+                            sample_frames.push(frame);
+                            frame = frame.saturating_add(step);
+                        }
+                        // 多点曲线把显式拐点精确落到采样帧，保证阶跃/预推拐角不被网格跳过。
+                        for pt in &note.expr.points {
+                            let f = to_frame(plan.onset + f64::from(pt.beat));
+                            if f >= start_frame && f < end_frame {
+                                sample_frames.push(f);
+                            }
+                        }
+                        sample_frames.sort_unstable();
+                        sample_frames.dedup();
+                        if sample_frames.len() > MAX_EXPRESSION_EVENTS.saturating_sub(1) {
+                            sample_frames.truncate(MAX_EXPRESSION_EVENTS.saturating_sub(1));
+                        }
+                        for frame in sample_frames {
                             let beat = map.seconds_to_beats(frame as f64 / sample_rate);
                             let cents = note
                                 .expr
                                 .cents_at(beat - plan.onset, duration_beats)
                                 .round() as i16;
                             points.push((frame, cents));
-                            frame = frame.saturating_add(step);
                         }
                         // 保证起音点一定有值（极短音符 / 采样步长大于时值时）。
                         if points.first().map(|p| p.0) != Some(start_frame) {
@@ -571,40 +638,64 @@ impl ScheduledEvents {
                             continue;
                         }
                         last = Some(cents);
-                        events.push(ScheduledMidi {
-                            frame,
+                        events.push((
+                            PHASE_EXPR,
+                            ScheduledMidi {
+                                frame,
+                                channel,
+                                event: MidiEvent::NotePitch {
+                                    note: note.pitch,
+                                    cents,
+                                },
+                            },
+                        ));
+                    }
+                    // 收音前把音高归零：下一颗同音音符不会继承上一颗的弯音。
+                    events.push((
+                        PHASE_RESET,
+                        ScheduledMidi {
+                            frame: end_frame,
                             channel,
                             event: MidiEvent::NotePitch {
                                 note: note.pitch,
-                                cents,
+                                cents: 0,
                             },
-                        });
-                    }
-                    // 收音前把音高归零：下一颗同音音符不会继承上一颗的弯音。
-                    events.push(ScheduledMidi {
-                        frame: end_frame,
-                        channel,
-                        event: MidiEvent::NotePitch {
-                            note: note.pitch,
-                            cents: 0,
                         },
-                    });
+                    ));
                 }
-                events.push(ScheduledMidi {
-                    frame: plan.end_frame,
-                    channel,
-                    event: MidiEvent::NoteOff { note: note.pitch },
-                });
+                events.push((
+                    PHASE_OFF,
+                    ScheduledMidi {
+                        frame: plan.end_frame,
+                        channel,
+                        event: MidiEvent::NoteOff { note: note.pitch },
+                    },
+                ));
             }
-            events.sort_by_key(|e| e.frame);
-            // 通用 MIDI 事件表：绝对拍 → 帧，与音符事件一起排序。
+            // 通用 MIDI 事件表：绝对拍 → 帧，与音符事件一起按 (frame, phase) 排序。
             if let Some(meta) = track.meta.as_ref() {
                 for item in &meta.midi_events {
-                    events.push(ScheduledMidi {
-                        frame: to_frame(item.beat.max(0.0)),
-                        channel: item.channel.min(15),
-                        event: item.event,
-                    });
+                    let phase = match item.event {
+                        MidiEvent::NoteOff { .. } => PHASE_OFF,
+                        MidiEvent::NoteOn { velocity: 0, .. } => PHASE_OFF,
+                        MidiEvent::NoteOn { .. } => PHASE_ON,
+                        MidiEvent::NoteVolume { .. }
+                        | MidiEvent::NotePitch { .. }
+                        | MidiEvent::PolyPressure { .. }
+                        | MidiEvent::NoteExpression { .. } => PHASE_EXPR,
+                        MidiEvent::ControlChange { .. }
+                        | MidiEvent::ProgramChange { .. }
+                        | MidiEvent::ChannelPressure { .. }
+                        | MidiEvent::PitchBend { .. } => PHASE_SETUP,
+                    };
+                    events.push((
+                        phase,
+                        ScheduledMidi {
+                            frame: to_frame(item.beat.max(0.0)),
+                            channel: item.channel.min(15),
+                            event: item.event,
+                        },
+                    ));
                 }
                 // 默认奏法：在轨道起点先切换一次（没有音符时也能生效）。
                 if let Some(switch) = meta
@@ -620,7 +711,8 @@ impl ScheduledEvents {
                     );
                 }
             }
-            events.sort_by_key(|e| e.frame);
+            events.sort_by_key(|(phase, e)| (e.frame, *phase));
+            let events: Vec<ScheduledMidi> = events.into_iter().map(|(_, e)| e).collect();
             // 自动化车道：解析键 + **结构性校验**——`inst:` 要求本轨有乐器，`fx<i>:`
             // 要求下标在效果链内；不满足就跟未知键一样丢弃（工程里仍保留，装回即恢复）。
             let lanes: Vec<ScheduledLane> = track
@@ -659,7 +751,17 @@ impl ScheduledEvents {
                     })
                 })
                 .collect();
-            edges[self_index] = sends.iter().map(|s| s.target_index).collect();
+            let output = track
+                .output
+                .and_then(|id| index_by_id.get(&id).copied())
+                .filter(|&dst| dst != self_index);
+            let mut out_edges: Vec<usize> = sends.iter().map(|s| s.target_index).collect();
+            if let Some(dst) = output {
+                if !out_edges.contains(&dst) {
+                    out_edges.push(dst);
+                }
+            }
+            edges[self_index] = out_edges;
             // 侧链：来源解析成下标；自己给自己、指向不存在的轨道一律当「不接」。
             // 同时给路由图补一条「源 → 目标」的边：源轨必须先算完，键缓冲里才有本块的信号。
             let effect_keys: Vec<Option<usize>> = track
@@ -688,10 +790,13 @@ impl ScheduledEvents {
                     .as_ref()
                     .map(|m| m.effective_pitch_bend_range())
                     .unwrap_or(TrackMeta::DEFAULT_PITCH_BEND_RANGE),
+                mpe: track.meta.as_ref().and_then(|m| m.mpe),
                 audio_clips,
                 lanes,
                 sends,
+                output,
                 effect_keys,
+                sidechain_only: sidechain_only_tracks.contains(&track.id),
             });
         }
 
@@ -707,6 +812,7 @@ impl ScheduledEvents {
         ScheduledEvents {
             tracks,
             master: project.master,
+            pan_law: project.pan_law,
             end_frame: to_frame(project.length_beats()),
             tempo: map.tempo_at(0.0),
             tempo_points,
@@ -742,13 +848,27 @@ mod tests {
         );
         assert_eq!(
             LaneTarget::from_key("cc:64"),
-            Some(LaneTarget::ControlChange(64))
+            Some(LaneTarget::ControlChange {
+                channel: 0,
+                controller: 64
+            })
+        );
+        assert_eq!(
+            LaneTarget::from_key("cc:3:11"),
+            Some(LaneTarget::ControlChange {
+                channel: 3,
+                controller: 11
+            })
         );
         assert_eq!(
             LaneTarget::from_key("cc:0"),
-            Some(LaneTarget::ControlChange(0)),
+            Some(LaneTarget::ControlChange {
+                channel: 0,
+                controller: 0
+            }),
             "CC 从 0 起"
         );
+        assert_eq!(LaneTarget::from_key("cc:16:1"), None, "通道最大 15");
         // 不认识 / 残缺的形式
         assert_eq!(LaneTarget::from_key(""), None);
         assert_eq!(LaneTarget::from_key("nope"), None);
@@ -767,6 +887,7 @@ mod tests {
         p.transport.tempo = 120.0;
         p.tracks.push(Track {
             meta: None,
+            output: None,
             id: TrackId(1),
             name: "Lead".into(),
             instrument: None,
@@ -1096,6 +1217,7 @@ mod tests {
         });
         p.tracks.push(Track {
             meta: None,
+            output: None,
             id: TrackId(1),
             name: "L".into(),
             instrument: None,
@@ -1154,6 +1276,7 @@ mod tests {
         let mut p = project_with_note();
         p.tracks.push(Track {
             meta: None,
+            output: None,
             id: TrackId(2),
             name: "Bus".into(),
             instrument: None,
@@ -1543,6 +1666,120 @@ mod tests {
         assert!(
             ev.windows(2).all(|w| w[0].frame <= w[1].frame),
             "事件必须按帧有序"
+        );
+    }
+
+    /// 同帧相位序：默认奏法 / CC / NoteOff 必须先于 NoteOn，而起音 NoteVolume / NotePitch 必须在 NoteOn 之后。
+    #[test]
+    fn same_frame_events_respect_phase_order() {
+        use crate::model::{ArticulationSwitch, MidiEventAt};
+
+        let mut p = project_with_note();
+        p.tracks[0].clips[0].notes[0].start = 0.0;
+        p.tracks[0].clips[0].notes[0].duration = 1.0;
+        p.tracks[0].clips[0].notes[0].volume = 90;
+        p.tracks[0].clips[0].notes[0].expr = crate::model::PitchExpression {
+            bend: 50,
+            bend_to: 50,
+            ..crate::model::PitchExpression::NONE
+        };
+        // 在 beat 1.0（与第一颗音符同帧结束）紧接第二颗音符。
+        p.tracks[0].clips[0].notes.push(Note {
+            id: 2,
+            pitch: 60,
+            start: 1.0,
+            duration: 1.0,
+            velocity: 100,
+            volume: 127,
+            offset: 0.0,
+            legato: false,
+            channel: None,
+            pressure: None,
+            expr: crate::model::PitchExpression::NONE,
+            lyric: None,
+        });
+        let mut arts = std::collections::BTreeMap::new();
+        arts.insert(
+            "sustain".into(),
+            ArticulationSwitch {
+                keyswitch: Some(24),
+                ..Default::default()
+            },
+        );
+        p.tracks[0].meta = Some(TrackMeta {
+            articulations: arts,
+            default_articulation: Some("sustain".into()),
+            midi_events: vec![MidiEventAt {
+                beat: 0.0,
+                channel: 0,
+                event: MidiEvent::ControlChange {
+                    controller: 64,
+                    value: 127,
+                },
+            }],
+            ..TrackMeta::default()
+        });
+
+        let s = ScheduledEvents::from_project(&p, 48_000.0);
+        let ev = &s.tracks[0].events;
+        let f0: Vec<&ScheduledMidi> = ev.iter().filter(|e| e.frame == 0).collect();
+        let pos0 = |pred: fn(&MidiEvent) -> bool| f0.iter().position(|e| pred(&e.event)).unwrap();
+        let ks_on = pos0(|e| matches!(e, MidiEvent::NoteOn { note: 24, .. }));
+        let cc64 = pos0(|e| matches!(e, MidiEvent::ControlChange { controller: 64, .. }));
+        let main_on = pos0(|e| matches!(e, MidiEvent::NoteOn { note: 60, .. }));
+        let vol = pos0(|e| matches!(e, MidiEvent::NoteVolume { note: 60, .. }));
+        let pitch = pos0(|e| matches!(e, MidiEvent::NotePitch { note: 60, cents: 50 }));
+
+        assert!(ks_on < main_on, "beat 0 默认奏法 keyswitch 应先于 NoteOn");
+        assert!(cc64 < main_on, "beat 0 CC 应先于 NoteOn");
+        assert!(main_on < vol, "NoteVolume 应在 NoteOn 之后");
+        assert!(main_on < pitch, "起音 NotePitch 应在 NoteOn 之后");
+
+        // 第 1 拍（24000 帧）：前一颗音符的归零 < NoteOff < 下一颗同音 NoteOn。
+        let f1: Vec<&ScheduledMidi> = ev.iter().filter(|e| e.frame == 24_000).collect();
+        let pos1 = |pred: fn(&MidiEvent) -> bool| f1.iter().position(|e| pred(&e.event)).unwrap();
+        let reset = pos1(|e| matches!(e, MidiEvent::NotePitch { note: 60, cents: 0 }));
+        let off = pos1(|e| matches!(e, MidiEvent::NoteOff { note: 60 }));
+        let next_on = pos1(|e| matches!(e, MidiEvent::NoteOn { note: 60, .. }));
+        assert!(reset < off && off < next_on, "同帧顺序应为 reset < NoteOff < NoteOn");
+    }
+
+    #[test]
+    fn multipoint_pitch_expression_samples_exact_breakpoints() {
+        let mut p = project_with_note();
+        p.tracks[0].clips[0].notes[0].duration = 2.0;
+        p.tracks[0].clips[0].notes[0].expr = crate::model::PitchExpression {
+            points: vec![
+                crate::model::PitchPoint {
+                    beat: 0.0,
+                    cents: 0,
+                },
+                crate::model::PitchPoint {
+                    beat: 0.37,
+                    cents: 200,
+                },
+                crate::model::PitchPoint {
+                    beat: 1.0,
+                    cents: 0,
+                },
+            ],
+            ..crate::model::PitchExpression::NONE
+        };
+        let s = ScheduledEvents::from_project(&p, 48_000.0);
+        // Note starts at beat 1.0 in project_with_note(); 120 BPM => 24000 frames/beat; 1.37 => 32880
+        let target_frame = (1.37 * 24_000.0f64).round() as u64;
+        assert!(
+            s.tracks[0].events.iter().any(|e| {
+                e.frame == target_frame
+                    && matches!(
+                        e.event,
+                        MidiEvent::NotePitch {
+                            note: 60,
+                            cents: 200
+                        }
+                    )
+            }),
+            "exact breakpoint frame {target_frame} should hit peak 200 cents"
         );
     }
 }

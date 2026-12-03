@@ -146,14 +146,15 @@ impl Plugin for Reverb {
         PARAM_TABLE
             .iter()
             .map(|(id, name, min, max, default)| ParamInfo {
-                id: (*id).into(),
-                name: (*name).into(),
-                min: *min,
-                max: *max,
-                default: *default,
-                automatable: true,
+                unit: Some("%".into()),
+                ..ParamInfo::basic(*id, *name, *min, *max, *default, true)
             })
             .collect()
+    }
+
+    fn format_param(&self, id: &ParamId, value: f32) -> Option<String> {
+        let _ = PARAM_TABLE.iter().position(|(k, ..)| *k == id.0.as_str())?;
+        Some(format!("{:.0}%", value.clamp(0.0, 1.0) * 100.0))
     }
 
     fn get_param(&self, id: &ParamId) -> Option<f32> {
@@ -252,7 +253,7 @@ mod tests {
     use super::*;
 
     fn ctx(frames: usize) -> ProcessContext {
-        ProcessContext { sample_rate: 48_000.0, block_size: frames, tempo: 120.0, playing: true }
+        ProcessContext { sample_rate: 48_000.0, block_size: frames, tempo: 120.0, playing: true, ..ProcessContext::default() }
     }
 
     /// 一帧脉冲进去，返回整段输出（左右各一份）。

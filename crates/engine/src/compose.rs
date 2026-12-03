@@ -887,6 +887,7 @@ mod tests {
             clips: vec![clip(notes, 16.0)],
             mixer: Default::default(),
             sends: vec![],
+            output: None,
             automation: vec![],
             meta: None,
         }

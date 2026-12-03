@@ -33,6 +33,7 @@ fn main() {
         block_size: 128,
         tempo: 120.0,
         playing: true,
+        ..ProcessContext::default()
     };
     let mut failures = 0usize;
     let mut check = |ok: bool, what: &str| {

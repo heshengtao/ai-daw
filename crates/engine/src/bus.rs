@@ -256,6 +256,42 @@ impl Engine {
         }
     }
 
+    /// 记下主总线**效果器**实例的二进制状态（不进撤销历史、不广播事件）。
+    pub fn set_master_effect_state(&mut self, index: usize, state: Vec<u8>) {
+        let Some(fx) = self.project.master_effects.get_mut(index) else {
+            return;
+        };
+        if fx.state == state {
+            return;
+        }
+        fx.state = state.clone();
+        if let Some(saved) = self.saved.master_effects.get_mut(index) {
+            saved.state = state;
+        }
+    }
+
+    /// 清除某个插件槽位上的零散参数覆盖（在加载出厂预设二进制快照后避免旧参数覆盖新预设）。
+    pub fn clear_plugin_params(
+        &mut self,
+        track: Option<TrackId>,
+        effect_index: Option<usize>,
+        master: bool,
+    ) {
+        let slot = if master {
+            effect_index.and_then(|i| self.project.master_effects.get_mut(i))
+        } else if let Some(tid) = track {
+            self.project.tracks.iter_mut().find(|t| t.id == tid).and_then(|t| match effect_index {
+                Some(i) => t.effects.get_mut(i),
+                None => t.instrument.as_mut(),
+            })
+        } else {
+            None
+        };
+        if let Some(inst) = slot {
+            inst.params.clear();
+        }
+    }
+
     /// 可撤销的命令次数。
     pub fn undo_depth(&self) -> usize {
         self.history.len()
@@ -907,6 +943,12 @@ impl Engine {
                     gain_db: crate::model::MixerChannel::normalize_gain_db(*gain_db),
                 }]
             }
+            Command::SetPanLaw(pan_law) => {
+                vec![Event::PanLawChanged {
+                    actor: actor.clone(),
+                    pan_law: *pan_law,
+                }]
+            }
             Command::SetSends { track, sends } => {
                 // 自发送无意义，在命令层就丢掉（否则会给总线图引入一个必然被忽略的环）。
                 let sends: Vec<crate::model::Send> = sends
@@ -918,6 +960,25 @@ impl Engine {
                     actor: actor.clone(),
                     track: *track,
                     sends,
+                }]
+            }
+            Command::SetTrackOutput { track, output } => {
+                let valid = if self.project.track(*track).is_none() {
+                    false
+                } else if let Some(dst) = output {
+                    *dst != *track
+                        && self.project.track(*dst).is_some()
+                        && !would_create_route_cycle(&self.project, *track, *dst)
+                } else {
+                    true
+                };
+                if !valid {
+                    return vec![];
+                }
+                vec![Event::TrackOutputChanged {
+                    actor: actor.clone(),
+                    track: *track,
+                    output: *output,
                 }]
             }
             Command::SetAutomation {
@@ -1743,6 +1804,29 @@ impl Engine {
     }
 }
 
+/// 判定将 `track` 路由到 `dst` 是否会在工程总线上形成有向环。
+pub fn would_create_route_cycle(project: &Project, track: TrackId, dst: TrackId) -> bool {
+    let mut stack = vec![dst];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(curr) = stack.pop() {
+        if curr == track {
+            return true;
+        }
+        if !visited.insert(curr) {
+            continue;
+        }
+        if let Some(t) = project.track(curr) {
+            if let Some(out) = t.output {
+                stack.push(out);
+            }
+            for s in &t.sends {
+                stack.push(s.target);
+            }
+        }
+    }
+    false
+}
+
 /// 当前 Unix 毫秒时间（操作记录的时间戳）。
 fn now_millis() -> u64 {
     std::time::SystemTime::now()
@@ -2390,6 +2474,7 @@ mod tests {
         let mut loaded = Project::new("loaded");
         loaded.tracks.push(Track {
             meta: None,
+            output: None,
             id: TrackId(7),
             name: "Lead".into(),
             instrument: Some(PluginInstance {
@@ -3914,5 +3999,50 @@ mod tests {
             )
             .is_empty());
         assert_eq!(e.undo_depth(), depth);
+    }
+
+    #[test]
+    fn set_track_output_rejects_self_and_cycles() {
+        let mut e = Engine::new("subgroup");
+        let a = match e.execute(Command::AddTrack { name: "A".into() }, Actor::Human)[0] {
+            Event::TrackAdded { id, .. } => id,
+            _ => unreachable!(),
+        };
+        let b = match e.execute(Command::AddTrack { name: "B".into() }, Actor::Human)[0] {
+            Event::TrackAdded { id, .. } => id,
+            _ => unreachable!(),
+        };
+        // Self-route rejected.
+        assert!(e
+            .execute(
+                Command::SetTrackOutput {
+                    track: a,
+                    output: Some(a),
+                },
+                Actor::Human
+            )
+            .is_empty());
+        // Valid A -> B accepted.
+        assert!(!e
+            .execute(
+                Command::SetTrackOutput {
+                    track: a,
+                    output: Some(b),
+                },
+                Actor::Human
+            )
+            .is_empty());
+        assert_eq!(e.project().track(a).unwrap().output, Some(b));
+        // Cycle B -> A rejected.
+        assert!(e
+            .execute(
+                Command::SetTrackOutput {
+                    track: b,
+                    output: Some(a),
+                },
+                Actor::Human
+            )
+            .is_empty());
+        assert_eq!(e.project().track(b).unwrap().output, None);
     }
 }

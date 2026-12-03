@@ -47,6 +47,7 @@ fn main() {
             block_size: 512,
             tempo: 120.0,
             playing: true,
+            ..ai_daw_plugin_api::ProcessContext::default()
         };
         let events = [TimedMidiEvent {
             frame: 0,

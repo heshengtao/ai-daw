@@ -1,5 +1,5 @@
 use crate::audio::{AudioBuffer, SampleProvider};
-use crate::model::Project;
+use crate::model::{Project, TrackId};
 use crate::player::Player;
 use crate::registry::PluginRegistry;
 use crate::schedule::ScheduledEvents;
@@ -61,6 +61,36 @@ pub fn render_with_assets_progress(
     registry: &PluginRegistry,
     options: &RenderOptions,
     assets: &dyn SampleProvider,
+    on_progress: impl FnMut(usize, usize),
+) -> AudioBuffer {
+    render_with_assets_and_sidechain_only_progress(project, registry, options, assets, &[], on_progress)
+}
+
+/// 同 [`render_with_assets`]，另可指定一组仅作为侧链触发源的轨道（它们驱动压缩器键缓冲但不混入输出）。
+pub fn render_with_assets_and_sidechain_only(
+    project: &Project,
+    registry: &PluginRegistry,
+    options: &RenderOptions,
+    assets: &dyn SampleProvider,
+    sidechain_only_tracks: &[TrackId],
+) -> AudioBuffer {
+    render_with_assets_and_sidechain_only_progress(
+        project,
+        registry,
+        options,
+        assets,
+        sidechain_only_tracks,
+        |_, _| {},
+    )
+}
+
+/// 同 [`render_with_assets_and_sidechain_only`]，并报告渲染进度。
+pub fn render_with_assets_and_sidechain_only_progress(
+    project: &Project,
+    registry: &PluginRegistry,
+    options: &RenderOptions,
+    assets: &dyn SampleProvider,
+    sidechain_only_tracks: &[TrackId],
     mut on_progress: impl FnMut(usize, usize),
 ) -> AudioBuffer {
     let sr = options.sample_rate;
@@ -68,7 +98,12 @@ pub fn render_with_assets_progress(
     let body_sec = map.beats_to_seconds(project.length_beats());
     let total_frames = ((body_sec + options.tail_seconds) * sr) as usize;
 
-    let schedule = ScheduledEvents::from_project_with_assets(project, sr, assets);
+    let schedule = ScheduledEvents::from_project_with_assets_and_sidechain_only(
+        project,
+        sr,
+        assets,
+        sidechain_only_tracks,
+    );
     // 插件实例（连同它们的 `prepare`）在构造 `Player` 时就已经就绪；这里的等待是留给
     // **自己异步装载素材**的外部插件（见 [`RenderOptions::settle_seconds`]）。
     let mut player = Player::new(schedule, registry, sr, BLOCK_SIZE);
@@ -264,6 +299,7 @@ mod tests {
         p.transport.tempo = 120.0;
         p.tracks.push(Track {
             meta: None,
+            output: None,
             id: TrackId(1),
             name: "Lead".into(),
             instrument: Some(PluginInstance {

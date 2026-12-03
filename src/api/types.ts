@@ -1,6 +1,12 @@
 /** 与引擎 `ai_daw_engine::model` 对应的前端视图类型（snake_case，id 为裸数字）。 */
 
-/** 音符级音高表达：推弦 / 滑音 / 揉弦。 */
+/** 音高曲线上的一个断点（相对起音的拍 + 音分）。 */
+export interface PitchPoint {
+  beat: number;
+  cents: number;
+}
+
+/** 音符级音高表达：推弦 / 滑音 / 揉弦 / 多点曲线。 */
 export interface PitchExpression {
   /** 起音时的音高偏移（音分，100 = 1 个半音）。预推弦 = 200。 */
   bend?: number;
@@ -16,6 +22,8 @@ export interface PitchExpression {
   vibrato_delay?: number;
   /** 揉弦渐入时长（拍）；0 = 立即满深度。 */
   vibrato_fade?: number;
+  /** 可选多点音高曲线（分段线性插值；给定后优先于三参数推弦）。 */
+  points?: PitchPoint[];
 }
 
 export interface Note {
@@ -224,6 +232,8 @@ export interface Track {
   mixer: MixerChannel;
   /** 发送（aux send）；空数组时后端不写这个键，所以是可选。 */
   sends?: Send[];
+  /** 子混音输出目标轨道 id；缺省/null 表示直通 Master。 */
+  output?: number | null;
   /** 自动化车道；空数组时后端不写这个键。 */
   automation?: AutomationLane[];
   /** 编曲元数据（分工 / 目标音域）；为空时后端不写这个键。 */
@@ -303,6 +313,9 @@ export interface Transport {
   keyframes?: Keyframe[];
 }
 
+/** 混音台声像律。 */
+export type PanLaw = "linear" | "equal_power_3db" | "equal_power_45db" | "equal_power_0db";
+
 export interface Project {
   name: string;
   transport: Transport;
@@ -310,6 +323,8 @@ export interface Project {
   master: MixerChannel;
   /** 主总线插入链；空时后端不写这个键。 */
   master_effects?: PluginInstance[];
+  /** 混音台声像律（默认 linear）。 */
+  pan_law?: PanLaw;
   /** 小节和弦表；空时后端不写这个键。 */
   harmony?: HarmonyBar[];
   /** 段落表；空时后端不写这个键。 */
@@ -776,6 +791,12 @@ export interface BackendParam {
   max: number;
   default: number;
   automatable: boolean;
+  unit?: string;
+  group?: string;
+  step_count?: number;
+  value_labels?: string[];
+  is_bypass?: boolean;
+  is_hidden?: boolean;
 }
 
 /** 一条用户预设（与后端 `presets::Preset` 一一对应）。 */
@@ -878,11 +899,33 @@ export interface AnalysisSpectrum {
 }
 
 /** 一次工程分析的完整结果（与后端 `analysis::Report` 一一对应）。 */
+export interface AnalysisStereoReport {
+  correlation: number;
+  low_end_correlation: number;
+  balance_db: number;
+  mid_side_ratio_db: number;
+  mono_loss_db: number;
+}
+
+export interface AnalysisBandEnergies {
+  sub_db: number;
+  low_db: number;
+  low_mid_db: number;
+  mid_db: number;
+  high_mid_db: number;
+  high_db: number;
+  air_db: number;
+}
+
 export interface AnalysisReport {
   loudness: AnalysisLoudness;
   /** 全曲 RMS（dBFS）；静音为 `null`。 */
   rms_dbfs: number | null;
   spectrum: AnalysisSpectrum;
+  stereo?: AnalysisStereoReport;
+  bands?: AnalysisBandEnergies;
+  crest_factor_db?: number;
+  plr_db?: number;
 }
 
 /** MCP 服务器配置（与后端 `mcp::McpConfig` 一一对应）。 */

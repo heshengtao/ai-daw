@@ -77,9 +77,11 @@ impl MixerChannel {
     /// 增益上界（dB）：+12 dB 足够补偿，同时挡住会削爆输出的夸张值。
     pub const MAX_GAIN_DB: f32 = 12.0;
 
-    /// 归一化增益；非有限值回落到 0 dB。
+    /// 归一化增益；`-inf` 压到 `MIN_GAIN_DB`（静音），其他非有限值回落到 0 dB。
     pub fn normalize_gain_db(db: f32) -> f32 {
-        if db.is_finite() {
+        if db == f32::NEG_INFINITY {
+            Self::MIN_GAIN_DB
+        } else if db.is_finite() {
             db.clamp(Self::MIN_GAIN_DB, Self::MAX_GAIN_DB)
         } else {
             0.0
@@ -585,7 +587,7 @@ impl TrackMeta {
     /// 弯音范围下界（半音）。
     pub const MIN_PITCH_BEND_RANGE: f32 = 0.01;
     /// 弯音范围上界（半音）。
-    pub const MAX_PITCH_BEND_RANGE: f32 = 24.0;
+    pub const MAX_PITCH_BEND_RANGE: f32 = 48.0;
 
     /// 是否什么都没设（用于决定要不要序列化）。
     pub fn is_empty(&self) -> bool {
@@ -659,6 +661,9 @@ pub struct Track {
     /// 发送（aux send）。旧工程缺省为空，且空时不写进 JSON（保持旧工程形状）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sends: Vec<Send>,
+    /// 子混音输出目标轨道；`None` = 直接送到 Master 总输出。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<TrackId>,
     /// 自动化车道。旧工程缺省为空，且空时不写进 JSON。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<AutomationLane>,

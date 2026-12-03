@@ -146,25 +146,35 @@ pub fn project_to_smf(project: &Project, only_tracks: Option<&[u64]>) -> Result<
         }
 
         for lane in &track.automation {
-            let Some(controller) = lane
-                .param
-                .strip_prefix("cc:")
-                .and_then(|rest| rest.trim().parse::<u8>().ok())
-                .filter(|cc| *cc <= 127)
+            let Some((lane_ch, controller)) = crate::schedule::LaneTarget::from_key(&lane.param)
+                .and_then(|t| match t {
+                    crate::schedule::LaneTarget::ControlChange {
+                        channel: cc_ch,
+                        controller,
+                    } => Some((
+                        if lane.param.matches(':').count() >= 2 {
+                            cc_ch
+                        } else {
+                            channel
+                        },
+                        controller,
+                    )),
+                    _ => None,
+                })
             else {
                 continue;
             };
             // 首点之前是常数：补一个 tick 0 的值，否则导出后开头会沿用「上一个文件」的状态。
             if let Some(first) = lane.points.first() {
                 if first.beat > 0.0 {
-                    events.push(cc_event(0, channel, controller, first.value));
+                    events.push(cc_event(0, lane_ch, controller, first.value));
                 }
             }
             for point in &lane.points {
                 if point.beat.is_finite() {
                     events.push(cc_event(
                         beat_to_tick(point.beat),
-                        channel,
+                        lane_ch,
                         controller,
                         point.value,
                     ));
@@ -435,6 +445,7 @@ mod tests {
             }],
             mixer: MixerChannel::default(),
             sends: vec![],
+            output: None,
             automation: vec![],
             meta: None,
         });
@@ -596,6 +607,7 @@ mod tests {
             }],
             mixer: MixerChannel::default(),
             sends: vec![],
+            output: None,
             automation: vec![],
             meta: None,
         });

@@ -83,10 +83,16 @@ function toSpec(raw: BackendParam): ParamSpec {
     name: raw.name,
     min: raw.min,
     max: raw.max,
-    step: span > 0 ? span / 100 : 0.01,
+    step: raw.step_count && raw.step_count > 0 && span > 0 ? span / raw.step_count : span > 0 ? span / 100 : 0.01,
     default: raw.default,
-    digits: 2,
+    unit: raw.unit,
+    digits: raw.step_count ? 0 : 2,
     automatable: raw.automatable,
+    group: raw.group,
+    stepCount: raw.step_count,
+    valueLabels: raw.value_labels,
+    isBypass: raw.is_bypass,
+    isHidden: raw.is_hidden,
   };
 }
 

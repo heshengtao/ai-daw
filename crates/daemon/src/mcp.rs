@@ -367,6 +367,53 @@ pub(crate) struct DescribePluginArgs {
     max_params: Option<usize>,
 }
 
+/// `format_plugin_param` 的参数。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct FormatPluginParamArgs {
+    /// 参数 id（由 `describe_plugin` 给出）。
+    param: String,
+    /// 参数数值（按插件报告的范围）。
+    value: f32,
+    /// 目标插件 id（省略时必须传 `track`）。
+    #[serde(default)]
+    plugin_id: Option<String>,
+    /// 目标轨道 id（传入且该轨已实例化时优先问活体插件格式化）。
+    #[serde(default)]
+    track: Option<u64>,
+    /// 效果链序号（0 起；配合 `track` 指定效果器，省略则看轨道乐器）。
+    #[serde(default)]
+    effect_index: Option<usize>,
+}
+
+/// `list_factory_presets` 的参数。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct ListFactoryPresetsArgs {
+    /// 插件 id 或名字（`vst3:…` / `clap:…` / `au:…` / `builtin.synth`）。
+    plugin_id: String,
+    /// 按预设名大小写不敏感子串过滤。
+    #[serde(default)]
+    query: Option<String>,
+    /// 最多返回条数；缺省 200。
+    #[serde(default)]
+    max_presets: Option<usize>,
+}
+
+/// `load_factory_preset` 的参数。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct LoadFactoryPresetArgs {
+    /// 预设在插件目录中的序号（0 起，由 `list_factory_presets` / `describe_plugin` 给出）。
+    index: usize,
+    /// 目标轨道 id；省略时配合 `master=true` 作用于主总线效果链。
+    #[serde(default)]
+    track: Option<u64>,
+    /// 效果链序号（0 起）；省略则作用于轨道乐器。
+    #[serde(default)]
+    effect_index: Option<usize>,
+    /// 是否作用于主总线（Master）效果链；为 true 时必须同时提供 `effect_index`。
+    #[serde(default)]
+    master: bool,
+}
+
 /// `add_effect` / `remove_effect` 的参数。
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct EffectArgs {
@@ -417,6 +464,91 @@ pub(crate) struct MoveEffectArgs {
     from: usize,
     /// 目标序号（0 起）。
     to: usize,
+}
+
+/// 开关轨道效果链中的某个效果器（旁通/启用）。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct EffectEnabledArgs {
+    /// 轨道 id。
+    track: u64,
+    /// 效果链里的序号（0 起）。
+    index: usize,
+    /// true = 启用；false = 旁通。
+    enabled: bool,
+}
+
+/// 为轨道效果器指定/清除侧链源轨道。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct EffectSidechainArgs {
+    /// 轨道 id。
+    track: u64,
+    /// 效果链里的序号（0 起）。
+    index: usize,
+    /// 侧链源轨道 id；省略或传 null = 清除侧链。
+    #[serde(default)]
+    source: Option<u64>,
+}
+
+/// 总线（Master）效果链新增参数。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct MasterEffectArgs {
+    /// 效果器插件 id 或名字（`builtin.compressor` / `builtin.limiter` …）。
+    plugin_id: String,
+}
+
+/// 总线（Master）效果器序号参数。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct MasterEffectIndexArgs {
+    /// 总线效果链里的序号（0 起）。
+    index: usize,
+}
+
+/// 设置总线（Master）单个效果器参数。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct MasterEffectParamArgs {
+    /// 总线效果链里的序号（0 起）。
+    index: usize,
+    /// 参数 id（由效果器定义，用 `describe_plugin` 查）。
+    param: String,
+    /// 参数值（按插件给出的范围）。
+    value: f32,
+}
+
+/// 一次写入总线（Master）效果器的整组参数（一个撤销步）。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct MasterEffectParamsArgs {
+    /// 总线效果链里的序号（0 起）。
+    index: usize,
+    /// 参数 id → 值。
+    params: HashMap<String, f32>,
+}
+
+/// 调整总线（Master）效果器在链中的位置。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct MoveMasterEffectArgs {
+    /// 原序号（0 起）。
+    from: usize,
+    /// 目标序号（0 起）。
+    to: usize,
+}
+
+/// 开关总线（Master）效果链中的某个效果器（旁通/启用）。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct MasterEffectEnabledArgs {
+    /// 总线效果链里的序号（0 起）。
+    index: usize,
+    /// true = 启用；false = 旁通。
+    enabled: bool,
+}
+
+/// 为总线（Master）效果器指定/清除侧链源轨道。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct MasterEffectSidechainArgs {
+    /// 总线效果链里的序号（0 起）。
+    index: usize,
+    /// 侧链源轨道 id；省略或传 null = 清除侧链。
+    #[serde(default)]
+    source: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -520,6 +652,15 @@ pub(crate) struct ClipRateArgs {
 }
 
 /// 音符级音高表达：推弦 / 滑音 / 揉弦。全部可选，单位见字段说明。
+/// 多点音高曲线上的一个断点（相对起音的拍 + 音分偏移）。
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub(crate) struct PitchPointArg {
+    /// 相对起音的拍偏移（`>= 0.0`）。
+    beat: f32,
+    /// 音高偏移（音分，100 = 1 半音，范围 ±2400）。
+    cents: i16,
+}
+
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub(crate) struct ExprArg {
     /// 起音时的音高偏移（音分，100 = 1 个半音）。预推弦 = 200。
@@ -543,6 +684,9 @@ pub(crate) struct ExprArg {
     /// 揉弦渐入时长（拍）；0 = 立即满深度。
     #[serde(default)]
     vibrato_fade: Option<f32>,
+    /// 多点音高曲线（分段线性插值；给定后优先于 bend/bend_to/bend_time，且与揉弦叠加）。
+    #[serde(default)]
+    points: Option<Vec<PitchPointArg>>,
 }
 
 impl ExprArg {
@@ -555,6 +699,18 @@ impl ExprArg {
             vibrato_rate: self.vibrato_rate.unwrap_or(0.0),
             vibrato_delay: self.vibrato_delay.unwrap_or(0.0),
             vibrato_fade: self.vibrato_fade.unwrap_or(0.0),
+            points: self
+                .points
+                .as_ref()
+                .map(|pts| {
+                    pts.iter()
+                        .map(|p| ai_daw_engine::model::PitchPoint {
+                            beat: p.beat,
+                            cents: p.cents,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
         .normalize()
     }
@@ -615,6 +771,12 @@ pub(crate) struct SendArg {
     target: u64,
     /// 发送增益（dB）。
     gain_db: f32,
+    /// 发送模式：`post`（推子后，默认）或 `pre`（推子前）。
+    #[serde(default)]
+    mode: Option<String>,
+    /// 是否静音该路发送（默认 false）。
+    #[serde(default)]
+    mute: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -623,6 +785,23 @@ pub(crate) struct SetSendsArgs {
     track: u64,
     /// 发送列表（整体替换；空数组 = 清空）。
     sends: Vec<SendArg>,
+}
+
+/// `set_track_output` 的参数。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct SetTrackOutputArgs {
+    /// 源轨道 id。
+    track: u64,
+    /// 目标总线轨道 id；省略或传 null = 直通 Master 总输出。
+    #[serde(default)]
+    output: Option<u64>,
+}
+
+/// `set_pan_law` 的参数。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct SetPanLawArgs {
+    /// 声像律：`linear`（默认）/ `equal_power_3db` / `equal_power_45db` / `equal_power_0db`。
+    pan_law: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -637,7 +816,7 @@ pub(crate) struct PointArg {
 pub(crate) struct SetAutomationArgs {
     /// 轨道 id。
     track: u64,
-    /// 参数名：`gain_db` / `pan` / `cc:<0..=127>`（MIDI 控制变化），或 `inst:<参数id>`（轨道乐器）/
+    /// 参数名：`gain_db` / `pan` / `cc:<0..=127>` 或 `cc:<0..=15>:<0..=127>`（MIDI 控制变化），`at:<0..=15>`（通道触后），或 `inst:<参数id>`（轨道乐器）/
     /// `fx<i>:<参数id>`（效果链第 i 个，i 从 0 起）。
     param: String,
     /// 关键点（整体替换；空数组 = 删除该车道）。
@@ -647,7 +826,7 @@ pub(crate) struct SetAutomationArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct HelpArgs {
     /// 能力域：`project` / `track` / `clip` / `note` / `composition` / `mix` / `audio` / `transport` /
-    /// `analysis` / `plugin` / `sound-design` / `sound-memory` / `theory` / `rhythm` / `genres` / `workflow` / `film` / `expression` / `extensions`；留空返回索引。
+    /// `analysis` / `plugin` / `sound-design` / `sound-memory` / `clap-plugin-dev` / `theory` / `rhythm` / `genres` / `workflow` / `film` / `expression` / `extensions`；留空返回索引。
     #[serde(default)]
     topic: Option<String>,
 }
@@ -730,6 +909,10 @@ pub(crate) const SKILL_DOCS: &[(&str, &str)] = &[
     (
         "extensions",
         include_str!("../../../skills/aidaw/references/extensions.md"),
+    ),
+    (
+        "clap-plugin-dev",
+        include_str!("../../../skills/aidaw/references/clap-plugin-dev.md"),
     ),
 ];
 
@@ -944,25 +1127,49 @@ pub(crate) struct ExportArgs {
     /// 只导出这些轨道（其他轨道静音）；省略 = 全部。
     #[serde(default)]
     tracks: Option<Vec<u64>>,
+    /// WAV 位深（`"16"` | `"24"` | `"32f"`）；省略默认 `"16"`。
+    #[serde(default)]
+    bit_depth: Option<String>,
+    /// 是否叠加确定性 TPDF 抖动（仅对 16/24-bit PCM 生效，默认 false）。
+    #[serde(default)]
+    dither: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct MasterExportArgs {
-    /// 目标 WAV 文件的绝对路径。
-    path: String,
+    /// 目标 WAV 文件的绝对路径；`as_track=true` 时可省略。
+    #[serde(default)]
+    path: Option<String>,
+    /// true = 落到工程末尾一条新「母带」音频轨（A/B 对比，可撤销）；false（默认）= 导出 WAV 到 `path`。
+    #[serde(default)]
+    as_track: bool,
     /// 目标积分响度（LUFS）；省略则用 -14。
     target_lufs: Option<f64>,
     /// 真峰值上限（dBTP）；省略则用 -1。
     ceiling_dbtp: Option<f64>,
     /// 立体声宽度（0–2，1 = 原样）；省略则用 1。
     stereo_width: Option<f32>,
+    /// 导出 WAV 位深（`"16"` | `"24"` | `"32f"`）；省略默认 `"16"`（母带推荐 `"24"`）。
+    #[serde(default)]
+    bit_depth: Option<String>,
+    /// 是否叠加确定性 TPDF 抖动（24/16-bit 推荐 true；默认 false）。
+    #[serde(default)]
+    dither: bool,
 }
 
 /// 母带导出的返回体：写到哪 + 前后观测。
 #[derive(serde::Serialize)]
 struct MasterExport {
     path: String,
+    #[serde(skip_serializing_if = "is_false")]
+    as_track: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
     report: ai_daw_mastering::MasterReport,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1115,6 +1322,15 @@ pub(crate) struct ExportStemsArgs {
     /// 文件名前缀（缺省轨道名）；会转成安全文件名。
     #[serde(default)]
     prefix: Option<String>,
+    /// 单条分轨是否保留 Master 总线效果器（如母带限制器/总线压缩）。默认 false，避免每轨各自触发母带限制器导致再合流音量/动态不准。
+    #[serde(default)]
+    include_master_effects: bool,
+    /// WAV 位深（`"16"` | `"24"` | `"32f"`）；省略默认 `"16"`。
+    #[serde(default)]
+    bit_depth: Option<String>,
+    /// 是否叠加确定性 TPDF 抖动（默认 false）。
+    #[serde(default)]
+    dither: bool,
 }
 
 /// 读取最近的操作记录。
@@ -1338,6 +1554,22 @@ pub(crate) struct SetNoteTagArgs {
     #[serde(default)]
     ornament: Option<String>,
     /// 奏法：`staccato` / `accent` / `legato` …；留空 = 清除该字段。
+    #[serde(default)]
+    articulation: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct SetNoteTagsArgs {
+    /// 轨道 id。
+    track: u64,
+    /// 片段 id。
+    clip: u64,
+    /// 要打标或清除标签的一批音符 id（稳定 id，一次事务一个撤销步）。
+    ids: Vec<u64>,
+    /// 装饰音类型：`grace` / `acciaccatura` / `mordent` …；留空 = 清除该字段。
+    #[serde(default)]
+    ornament: Option<String>,
+    /// 奏法：`harmonics` / `palm_mute` / `staccato` …；留空 = 清除该字段。
     #[serde(default)]
     articulation: Option<String>,
 }
@@ -1664,16 +1896,16 @@ pub(crate) struct SetSectionsArgs {
 pub(crate) struct TrackMetaArgs {
     /// 轨道 id。
     track: u64,
-    /// 分工：`lead` / `chords` / `bass` / `drums` / `pad` / `fx`…（留空 = 清除）。
+    /// 分工：`lead` / `chords` / `bass` / `drums` / `pad` / `fx`…（省略 = 保持不变；空串 `""` = 清除）。
     #[serde(default)]
     role: Option<String>,
-    /// 目标音域下界（与 `max_pitch` 一起给；都不给 = 清除音域）。
+    /// 目标音域下界（与 `max_pitch` 一起给；省略 = 保持不变）。
     #[serde(default)]
     min_pitch: Option<u8>,
     /// 目标音域上界。
     #[serde(default)]
     max_pitch: Option<u8>,
-    /// MIDI 弯音范围（半音，默认 2）。推弦/揉弦依赖它把音分换算成插件实际范围。
+    /// MIDI 弯音范围（半音，默认 2；省略 = 保持不变）。推弦/揉弦依赖它把音分换算成插件实际范围。
     #[serde(default)]
     pitch_bend_range: Option<f32>,
     /// MPE 区域：`lower` / `upper` / `off`。留空 = 保持现状（不清除）。
@@ -1682,6 +1914,9 @@ pub(crate) struct TrackMetaArgs {
     /// MPE 成员通道数（1..=15，缺省 15）。
     #[serde(default)]
     mpe_channels: Option<u8>,
+    /// true = 显式清除该轨的分工 / 音域 / 弯音范围 / MPE（不传其它字段时也会清除）。
+    #[serde(default)]
+    clear: bool,
 }
 
 /// 通用 MIDI 事件表里的一条（绝对拍 + 通道 + 事件本体）。
@@ -1881,6 +2116,16 @@ pub(crate) struct ImportArticulationMapArgs {
 pub(crate) struct RuntimeIdArgs {
     /// 运行时 id（`list_runtimes` 返回的 `id`）。
     id: String,
+}
+
+/// 高风险下载/安装运行时的参数。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct InstallRuntimeArgs {
+    /// 运行时 id（`list_runtimes` 返回的 `id`）。
+    id: String,
+    /// 必须传 `true`（且用户在当前对话中明确同意）才允许下载安装。
+    #[serde(default)]
+    confirm: bool,
 }
 
 /// 模型 id（`list_models` 返回的 `id`）。
@@ -2355,6 +2600,15 @@ pub(crate) mod tools {
                 "state_bytes": instance.state.len(),
             })
         };
+        let effect_item = |index: usize, effect: &PluginInstance| {
+            let mut item = plugin(effect);
+            item["index"] = serde_json::json!(index);
+            item["enabled"] = serde_json::json!(effect.enabled);
+            if let Some(sc) = &effect.sidechain {
+                item["sidechain"] = serde_json::json!(sc.track.0);
+            }
+            item
+        };
 
         let tracks: Vec<serde_json::Value> = project
             .tracks
@@ -2387,12 +2641,19 @@ pub(crate) mod tools {
                         .effects
                         .iter()
                         .enumerate()
-                        .map(|(index, effect)| {
-                            let mut item = plugin(effect);
-                            item["index"] = serde_json::json!(index);
-                            item
-                        })
+                        .map(|(index, effect)| effect_item(index, effect))
                         .collect::<Vec<_>>(),
+                    "sends": t
+                        .sends
+                        .iter()
+                        .map(|s| serde_json::json!({
+                            "target": s.target.0,
+                            "gain_db": s.gain_db,
+                            "mode": s.mode,
+                            "mute": s.mute,
+                        }))
+                        .collect::<Vec<_>>(),
+                    "output": t.output.map(|id| id.0),
                     "mixer": {
                         "gain_db": t.mixer.gain_db,
                         "pan": t.mixer.pan,
@@ -2440,6 +2701,13 @@ pub(crate) mod tools {
             "master": {
                 "gain_db": project.master.gain_db,
                 "pan": project.master.pan,
+                "pan_law": project.pan_law,
+                "effects": project
+                    .master_effects
+                    .iter()
+                    .enumerate()
+                    .map(|(index, effect)| effect_item(index, effect))
+                    .collect::<Vec<_>>(),
             },
             "harmony_bars": project.harmony.len(),
             "sections": project
@@ -2803,13 +3071,37 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
                     "params".into(),
                     serde_json::json!(shown
                         .iter()
-                        .map(|p| serde_json::json!({
-                            "id": p.id.0,
-                            "name": p.name,
-                            "min": p.min,
-                            "max": p.max,
-                            "default": p.default,
-                        }))
+                        .map(|p| {
+                            let mut obj = serde_json::json!({
+                                "id": p.id.0,
+                                "name": p.name,
+                                "min": p.min,
+                                "max": p.max,
+                                "default": p.default,
+                                "automatable": p.automatable,
+                            });
+                            if let Some(m) = obj.as_object_mut() {
+                                if let Some(u) = &p.unit {
+                                    m.insert("unit".into(), serde_json::json!(u));
+                                }
+                                if let Some(g) = &p.group {
+                                    m.insert("group".into(), serde_json::json!(g));
+                                }
+                                if let Some(sc) = p.step_count {
+                                    m.insert("step_count".into(), serde_json::json!(sc));
+                                }
+                                if !p.value_labels.is_empty() {
+                                    m.insert("value_labels".into(), serde_json::json!(p.value_labels));
+                                }
+                                if p.is_bypass {
+                                    m.insert("is_bypass".into(), serde_json::json!(true));
+                                }
+                                if p.is_hidden {
+                                    m.insert("is_hidden".into(), serde_json::json!(true));
+                                }
+                            }
+                            obj
+                        })
                         .collect::<Vec<_>>()),
                 );
             }
@@ -2844,9 +3136,361 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
                     "hint": "完整参数用 list_synth_presets 取；落地用 set_params(track, params, reset=true)。",
                 }),
             );
+        } else if let Ok(ext_presets) = commands::plugin_factory_presets_with(&catalog, &entry.id) {
+            if !ext_presets.is_empty() {
+                let shown: Vec<serde_json::Value> = ext_presets
+                    .iter()
+                    .take(100)
+                    .map(|p| {
+                        serde_json::json!({
+                            "index": p.index,
+                            "name": p.name,
+                            "unit_id": p.unit_id,
+                        })
+                    })
+                    .collect();
+                map.insert(
+                    "factory_presets".into(),
+                    serde_json::json!({
+                        "count": ext_presets.len(),
+                        "truncated": ext_presets.len() > shown.len(),
+                        "items": shown,
+                        "hint": "用 load_factory_preset(index, track, ...) 直接加载出厂预设。",
+                    }),
+                );
+            }
         }
         map.insert("usage".into(), serde_json::json!(usage_hints(&brief)));
         json_s(&out)
+    }
+
+    /// 按插件自身映射把参数值格式化成人类可读文本（如 `440.00 Hz` / `-6.0 dB`）。
+    pub(crate) fn format_plugin_param(
+        app: &AppHandle,
+        args: FormatPluginParamArgs,
+    ) -> Result<String, String> {
+        let state = app.state::<Arc<AppState>>();
+        let project = snapshot(app);
+        let mut resolved_plugin_id = args.plugin_id.clone();
+
+        if let Some(tid) = args.track {
+            let track = track_or_err(&project, tid)?;
+            let slot_id = match args.effect_index {
+                Some(idx) => track
+                    .effects
+                    .get(idx)
+                    .map(|fx| fx.plugin_id.clone())
+                    .ok_or_else(|| format!("轨道 {tid} 效果链序号 {idx} 越界"))?,
+                None => track
+                    .instrument
+                    .as_ref()
+                    .map(|i| i.plugin_id.clone())
+                    .ok_or_else(|| format!("轨道 {tid} 没有乐器"))?,
+            };
+            if resolved_plugin_id.is_none() {
+                resolved_plugin_id = Some(slot_id.clone());
+            }
+            let slot = match args.effect_index {
+                Some(idx) => ai_daw_engine::registry::PluginSlot::Effect(idx),
+                None => ai_daw_engine::registry::PluginSlot::Instrument,
+            };
+            let handle_opt = state
+                .editor_handles
+                .lock()
+                .unwrap()
+                .get(&(tid, slot))
+                .filter(|s| s.plugin_id == slot_id)
+                .map(|s| s.handle.clone());
+            if let Some(handle) = handle_opt {
+                if let Some(formatted) = handle.format_param(
+                    &ai_daw_plugin_api::ParamId(args.param.clone()),
+                    args.value,
+                ) {
+                    return json_s(&serde_json::json!({
+                        "plugin_id": slot_id,
+                        "param": args.param,
+                        "value": args.value,
+                        "formatted": formatted,
+                    }));
+                }
+            }
+        }
+
+        let entries = catalog_entries(app);
+        let target_id = resolved_plugin_id
+            .as_deref()
+            .ok_or_else(|| "请提供 plugin_id 或 track".to_string())?;
+        let entry = plugin_info::resolve(&entries, target_id)?;
+        let catalog = state.catalog_snapshot();
+        let formatted = commands::format_plugin_param_with(&catalog, &entry.id, &args.param, args.value)?;
+        json_s(&serde_json::json!({
+            "plugin_id": entry.id,
+            "param": args.param,
+            "value": args.value,
+            "formatted": formatted,
+        }))
+    }
+
+    /// 列出插件（第三方 VST3/CLAP/AU 或内置）的出厂预设目录。
+    pub(crate) fn list_factory_presets(
+        app: &AppHandle,
+        args: ListFactoryPresetsArgs,
+    ) -> Result<String, String> {
+        let entries = catalog_entries(app);
+        let entry = plugin_info::resolve(&entries, &args.plugin_id)?;
+        let needle = args
+            .query
+            .as_deref()
+            .map(|q| q.trim().to_lowercase())
+            .filter(|q| !q.is_empty());
+        let cap = args.max_presets.unwrap_or(200).clamp(1, 500);
+
+        if entry.id == ai_daw_engine::registry::BUILTIN_SYNTH {
+            let mut items: Vec<serde_json::Value> = factory_presets::all()
+                .iter()
+                .filter(|p| {
+                    needle.as_ref().is_none_or(|n| {
+                        p.id.to_lowercase().contains(n)
+                            || p.label.to_lowercase().contains(n)
+                            || p.category.to_lowercase().contains(n)
+                    })
+                })
+                .enumerate()
+                .map(|(idx, p)| {
+                    serde_json::json!({
+                        "index": idx,
+                        "id": p.id,
+                        "name": p.label,
+                        "category": p.category,
+                    })
+                })
+                .collect();
+            let total = items.len();
+            items.truncate(cap);
+            return json_s(&serde_json::json!({
+                "plugin_id": entry.id,
+                "count": total,
+                "truncated": total > items.len(),
+                "presets": items,
+            }));
+        }
+
+        let catalog = app.state::<Arc<AppState>>().catalog_snapshot();
+        let all = commands::plugin_factory_presets_with(&catalog, &entry.id)?;
+        let filtered: Vec<_> = all
+            .into_iter()
+            .filter(|p| {
+                needle
+                    .as_ref()
+                    .is_none_or(|n| p.name.to_lowercase().contains(n))
+            })
+            .collect();
+        let total = filtered.len();
+        let presets: Vec<serde_json::Value> = filtered
+            .into_iter()
+            .take(cap)
+            .map(|p| {
+                serde_json::json!({
+                    "index": p.index,
+                    "unit_id": p.unit_id,
+                    "name": p.name,
+                })
+            })
+            .collect();
+        json_s(&serde_json::json!({
+            "plugin_id": entry.id,
+            "count": total,
+            "truncated": total > presets.len(),
+            "presets": presets,
+        }))
+    }
+
+    /// 加载第三方插件自报的出厂预设（通过序号），并把更新后的状态/参数落盘进工程。
+    pub(crate) fn load_factory_preset(
+        app: &AppHandle,
+        actor: &Actor,
+        args: LoadFactoryPresetArgs,
+    ) -> Result<String, String> {
+        if !args.master && args.track.is_none() {
+            return Err("请提供 track（或设 master=true 配合 effect_index）".into());
+        }
+        if args.master && args.effect_index.is_none() {
+            return Err("作用于主总线（master=true）时必须提供 effect_index".into());
+        }
+
+        let state = app.state::<Arc<AppState>>();
+        let project = snapshot(app);
+        let plugin_id = if args.master {
+            let idx = args.effect_index.unwrap();
+            project
+                .master_effects
+                .get(idx)
+                .map(|fx| fx.plugin_id.clone())
+                .ok_or_else(|| format!("主总线效果链序号 {idx} 越界"))?
+        } else {
+            let tid = args.track.unwrap();
+            let t = track_or_err(&project, tid)?;
+            match args.effect_index {
+                Some(idx) => t
+                    .effects
+                    .get(idx)
+                    .map(|fx| fx.plugin_id.clone())
+                    .ok_or_else(|| format!("轨道 {tid} 效果链序号 {idx} 越界"))?,
+                None => t
+                    .instrument
+                    .as_ref()
+                    .map(|i| i.plugin_id.clone())
+                    .ok_or_else(|| format!("轨道 {tid} 没有挂载乐器"))?,
+            }
+        };
+
+        let live_handle = if !args.master {
+            let tid = args.track.unwrap();
+            let slot = match args.effect_index {
+                Some(idx) => ai_daw_engine::registry::PluginSlot::Effect(idx),
+                None => ai_daw_engine::registry::PluginSlot::Instrument,
+            };
+            state
+                .editor_handles
+                .lock()
+                .unwrap()
+                .get(&(tid, slot))
+                .filter(|s| s.plugin_id == plugin_id)
+                .map(|s| s.handle.clone())
+        } else {
+            None
+        };
+
+        let (preset_name, saved_state, param_values) = if let Some(handle) = live_handle {
+            handle
+                .load_factory_preset(args.index)
+                .map_err(|e| e.to_string())?;
+            let preset_name = handle
+                .factory_presets()
+                .into_iter()
+                .find(|p| p.index == args.index)
+                .map(|p| p.name)
+                .unwrap_or_else(|| format!("#{}", args.index));
+            let bytes = handle.save_state();
+            let params = handle.read_params();
+            (preset_name, bytes, params)
+        } else if let Some(mut plugin) = crate::plugins::builtin_instance(&plugin_id) {
+            plugin
+                .load_factory_preset(args.index)
+                .map_err(|e| e.to_string())?;
+            let preset_name = plugin
+                .factory_presets()
+                .into_iter()
+                .find(|p| p.index == args.index)
+                .map(|p| p.name)
+                .unwrap_or_else(|| format!("#{}", args.index));
+            let bytes = plugin.save_state();
+            let params: std::collections::BTreeMap<String, f32> = plugin
+                .params()
+                .into_iter()
+                .filter_map(|p| plugin.get_param(&p.id).map(|v| (p.id.0, v)))
+                .collect();
+            (preset_name, bytes, params)
+        } else {
+            let catalog = state.catalog_snapshot();
+            let entry = catalog
+                .iter()
+                .find(|e| e.id == plugin_id)
+                .ok_or_else(|| format!("未知或未安装插件：{plugin_id}"))?
+                .clone();
+            if let Some(blocked) = crate::quarantine::get(&entry.path) {
+                return Err(format!(
+                    "插件「{}」已隔离（{}）",
+                    entry.name, blocked.reason
+                ));
+            }
+            let idx = args.index;
+            ai_daw_host_vst3::inspect_catalog_plugin(&entry, move |plugin| {
+                plugin
+                    .load_factory_preset(idx)
+                    .map_err(|e| e.to_string())?;
+                let preset_name = plugin
+                    .factory_presets()
+                    .into_iter()
+                    .find(|p| p.index == idx)
+                    .map(|p| p.name)
+                    .unwrap_or_else(|| format!("#{idx}"));
+                let bytes = plugin.save_state();
+                let params: std::collections::BTreeMap<String, f32> = plugin
+                    .params()
+                    .into_iter()
+                    .filter_map(|p| plugin.get_param(&p.id).map(|v| (p.id.0, v)))
+                    .collect();
+                Ok::<_, String>((preset_name, bytes, params))
+            })
+            .map_err(|e| e.to_string())??
+        };
+
+        let reload_needed = {
+            let mut engine = state.engine.lock().unwrap();
+            let mut reload = false;
+            if !saved_state.is_empty() {
+                if args.master {
+                    let idx = args.effect_index.unwrap();
+                    engine.set_master_effect_state(idx, saved_state.clone());
+                    engine.clear_plugin_params(None, Some(idx), true);
+                    reload = true;
+                } else {
+                    let tid = TrackId(args.track.unwrap());
+                    match args.effect_index {
+                        Some(idx) => {
+                            engine.set_effect_state(tid, idx, saved_state.clone());
+                            engine.clear_plugin_params(Some(tid), Some(idx), false);
+                        }
+                        None => {
+                            engine.set_instrument_state(tid, &plugin_id, saved_state.clone());
+                            engine.clear_plugin_params(Some(tid), None, false);
+                        }
+                    }
+                }
+            }
+            reload
+        };
+
+        if saved_state.is_empty() && !param_values.is_empty() {
+            let cmds: Vec<Command> = param_values
+                .iter()
+                .map(|(param, value)| {
+                    if args.master {
+                        Command::SetMasterEffectParam {
+                            index: args.effect_index.unwrap(),
+                            param: param.clone(),
+                            value: *value,
+                        }
+                    } else if let Some(idx) = args.effect_index {
+                        Command::SetEffectParam {
+                            track: TrackId(args.track.unwrap()),
+                            index: idx,
+                            param: param.clone(),
+                            value: *value,
+                        }
+                    } else {
+                        Command::SetParam {
+                            track: TrackId(args.track.unwrap()),
+                            param: param.clone(),
+                            value: *value,
+                        }
+                    }
+                })
+                .collect();
+            commands::run_agent_all_as(app, actor.clone(), cmds);
+        } else if reload_needed {
+            let updated = snapshot(app);
+            state.audio.load(&updated);
+        }
+
+        json_s(&serde_json::json!({
+            "plugin_id": plugin_id,
+            "preset_index": args.index,
+            "preset_name": preset_name,
+            "state_bytes": saved_state.len(),
+            "param_count": param_values.len(),
+        }))
     }
 
     /// 这个插件的用户预设（跨工程，存在 `presets.json`）：名字 + 参数快照。
@@ -3319,6 +3963,17 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
         actor: &Actor,
         args: MoveEffectArgs,
     ) -> Result<String, String> {
+        let project = snapshot(app);
+        let t = track_or_err(&project, args.track)?;
+        if args.from >= t.effects.len() || args.to >= t.effects.len() {
+            return Err(format!(
+                "轨道 {} 的效果链长度为 {}，序号 {}/{} 越界",
+                args.track,
+                t.effects.len(),
+                args.from,
+                args.to
+            ));
+        }
         commands::run_agent_as(
             app,
             actor.clone(),
@@ -3333,6 +3988,336 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             "轨道 {} 效果链的第 {} 个已移到第 {} 位。当前链：{}",
             args.track, args.from, args.to, chain
         ))
+    }
+
+    pub(crate) fn set_effect_enabled(
+        app: &AppHandle,
+        actor: &Actor,
+        args: EffectEnabledArgs,
+    ) -> Result<String, String> {
+        let project = snapshot(app);
+        let t = track_or_err(&project, args.track)?;
+        if args.index >= t.effects.len() {
+            return Err(format!(
+                "轨道 {} 的效果链长度为 {}，序号 {} 越界",
+                args.track,
+                t.effects.len(),
+                args.index
+            ));
+        }
+        commands::run_agent_as(
+            app,
+            actor.clone(),
+            Command::SetEffectEnabled {
+                track: TrackId(args.track),
+                index: args.index,
+                enabled: args.enabled,
+            },
+        );
+        Ok(format!(
+            "轨道 {} 效果链第 {} 个已{}",
+            args.track,
+            args.index,
+            if args.enabled { "启用" } else { "旁通" }
+        ))
+    }
+
+    pub(crate) fn set_effect_sidechain(
+        app: &AppHandle,
+        actor: &Actor,
+        args: EffectSidechainArgs,
+    ) -> Result<String, String> {
+        let project = snapshot(app);
+        let t = track_or_err(&project, args.track)?;
+        if args.index >= t.effects.len() {
+            return Err(format!(
+                "轨道 {} 的效果链长度为 {}，序号 {} 越界",
+                args.track,
+                t.effects.len(),
+                args.index
+            ));
+        }
+        if let Some(src) = args.source {
+            if src == args.track {
+                return Err(format!("轨道 {} 不能把自己设为自己的侧链源", args.track));
+            }
+            let _ = track_or_err(&project, src)?;
+        }
+        commands::run_agent_as(
+            app,
+            actor.clone(),
+            Command::SetEffectSidechain {
+                track: TrackId(args.track),
+                index: args.index,
+                source: args.source.map(TrackId),
+            },
+        );
+        Ok(match args.source {
+            Some(src) => format!(
+                "轨道 {} 效果链第 {} 个的侧链源已设为轨道 {}",
+                args.track, args.index, src
+            ),
+            None => format!(
+                "轨道 {} 效果链第 {} 个的侧链已清除",
+                args.track, args.index
+            ),
+        })
+    }
+
+    fn format_effect_slice(
+        entries: &[plugin_info::Entry],
+        effects: &[PluginInstance],
+    ) -> String {
+        if effects.is_empty() {
+            return "空".into();
+        }
+        effects
+            .iter()
+            .enumerate()
+            .map(|(i, effect)| {
+                let name = entries
+                    .iter()
+                    .find(|e| e.id == effect.plugin_id)
+                    .map(|e| e.name.clone())
+                    .unwrap_or_else(|| effect.plugin_id.clone());
+                let mut tag = format!("{i}:{name}");
+                if !effect.enabled {
+                    tag.push_str("[旁通]");
+                }
+                if let Some(sc) = &effect.sidechain {
+                    tag.push_str(&format!("[sc:{}]", sc.track.0));
+                }
+                tag
+            })
+            .collect::<Vec<_>>()
+            .join(" → ")
+    }
+
+    fn master_effect_chain(app: &AppHandle) -> String {
+        let project = snapshot(app);
+        let entries = catalog_entries(app);
+        format_effect_slice(&entries, &project.master_effects)
+    }
+
+    pub(crate) fn add_master_effect(
+        app: &AppHandle,
+        actor: &Actor,
+        args: MasterEffectArgs,
+    ) -> Result<String, String> {
+        let entries = catalog_entries(app);
+        let entry = plugin_info::resolve(&entries, &args.plugin_id)?;
+        let brief = plugin_info::brief(&entry);
+        if brief.kind == PluginKind::Instrument {
+            return Err(format!(
+                "「{}」是乐器，不能加进总线效果链。",
+                brief.name
+            ));
+        }
+        commands::run_agent_as(
+            app,
+            actor.clone(),
+            Command::AddMasterEffect {
+                plugin_id: entry.id.clone(),
+            },
+        );
+        let chain = master_effect_chain(app);
+        Ok(format!(
+            "已把 {}（{}，id={}）追加到总输出（Master）效果链末尾。{} 当前链：{}",
+            brief.name,
+            plugin_info::category_label(brief.category),
+            brief.id,
+            brief.description,
+            chain
+        ))
+    }
+
+    pub(crate) fn remove_master_effect(
+        app: &AppHandle,
+        actor: &Actor,
+        args: MasterEffectIndexArgs,
+    ) -> Result<String, String> {
+        let project = snapshot(app);
+        if args.index >= project.master_effects.len() {
+            return Err(format!(
+                "总输出效果链长度为 {}，序号 {} 越界",
+                project.master_effects.len(),
+                args.index
+            ));
+        }
+        commands::run_agent_as(
+            app,
+            actor.clone(),
+            Command::RemoveMasterEffect { index: args.index },
+        );
+        let chain = master_effect_chain(app);
+        Ok(format!(
+            "已移除总输出效果链的第 {} 个。当前链：{}",
+            args.index, chain
+        ))
+    }
+
+    pub(crate) fn move_master_effect(
+        app: &AppHandle,
+        actor: &Actor,
+        args: MoveMasterEffectArgs,
+    ) -> Result<String, String> {
+        let project = snapshot(app);
+        if args.from >= project.master_effects.len() || args.to >= project.master_effects.len() {
+            return Err(format!(
+                "总输出效果链长度为 {}，序号 {}/{} 越界",
+                project.master_effects.len(),
+                args.from,
+                args.to
+            ));
+        }
+        commands::run_agent_as(
+            app,
+            actor.clone(),
+            Command::MoveMasterEffect {
+                from: args.from,
+                to: args.to,
+            },
+        );
+        let chain = master_effect_chain(app);
+        Ok(format!(
+            "总输出效果链的第 {} 个已移到第 {} 位。当前链：{}",
+            args.from, args.to, chain
+        ))
+    }
+
+    pub(crate) fn set_master_effect_param(
+        app: &AppHandle,
+        actor: &Actor,
+        args: MasterEffectParamArgs,
+    ) -> Result<String, String> {
+        if !args.value.is_finite() {
+            return Err(format!(
+                "参数 {} 的值不是有限数：{}",
+                args.param, args.value
+            ));
+        }
+        let project = snapshot(app);
+        if args.index >= project.master_effects.len() {
+            return Err(format!(
+                "总输出效果链长度为 {}，序号 {} 越界",
+                project.master_effects.len(),
+                args.index
+            ));
+        }
+        commands::run_agent_as(
+            app,
+            actor.clone(),
+            Command::SetMasterEffectParam {
+                index: args.index,
+                param: args.param.clone(),
+                value: args.value,
+            },
+        );
+        Ok(format!(
+            "总输出效果链第 {} 个的 {} 已设为 {}",
+            args.index, args.param, args.value
+        ))
+    }
+
+    pub(crate) fn set_master_effect_params(
+        app: &AppHandle,
+        actor: &Actor,
+        args: MasterEffectParamsArgs,
+    ) -> Result<String, String> {
+        if args.params.is_empty() {
+            return Err("params 为空：至少给一个参数".into());
+        }
+        let project = snapshot(app);
+        if args.index >= project.master_effects.len() {
+            return Err(format!(
+                "总输出效果链长度为 {}，序号 {} 越界",
+                project.master_effects.len(),
+                args.index
+            ));
+        }
+        let mut pairs: Vec<(String, f32)> = args.params.into_iter().collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut commands = Vec::with_capacity(pairs.len());
+        let mut applied = Vec::with_capacity(pairs.len());
+        for (param, value) in pairs {
+            if !value.is_finite() {
+                return Err(format!("参数 {param} 的值不是有限数：{value}"));
+            }
+            applied.push(format!("{param}={value}"));
+            commands.push(Command::SetMasterEffectParam {
+                index: args.index,
+                param,
+                value,
+            });
+        }
+        commands::run_agent_all_as(app, actor.clone(), commands);
+        Ok(format!(
+            "总输出效果链第 {} 个已写入 {} 个参数（一个撤销步）：{}",
+            args.index,
+            applied.len(),
+            applied.join(", ")
+        ))
+    }
+
+    pub(crate) fn set_master_effect_enabled(
+        app: &AppHandle,
+        actor: &Actor,
+        args: MasterEffectEnabledArgs,
+    ) -> Result<String, String> {
+        let project = snapshot(app);
+        if args.index >= project.master_effects.len() {
+            return Err(format!(
+                "总输出效果链长度为 {}，序号 {} 越界",
+                project.master_effects.len(),
+                args.index
+            ));
+        }
+        commands::run_agent_as(
+            app,
+            actor.clone(),
+            Command::SetMasterEffectEnabled {
+                index: args.index,
+                enabled: args.enabled,
+            },
+        );
+        Ok(format!(
+            "总输出效果链第 {} 个已{}",
+            args.index,
+            if args.enabled { "启用" } else { "旁通" }
+        ))
+    }
+
+    pub(crate) fn set_master_effect_sidechain(
+        app: &AppHandle,
+        actor: &Actor,
+        args: MasterEffectSidechainArgs,
+    ) -> Result<String, String> {
+        let project = snapshot(app);
+        if args.index >= project.master_effects.len() {
+            return Err(format!(
+                "总输出效果链长度为 {}，序号 {} 越界",
+                project.master_effects.len(),
+                args.index
+            ));
+        }
+        if let Some(src) = args.source {
+            let _ = track_or_err(&project, src)?;
+        }
+        commands::run_agent_as(
+            app,
+            actor.clone(),
+            Command::SetMasterEffectSidechain {
+                index: args.index,
+                source: args.source.map(TrackId),
+            },
+        );
+        Ok(match args.source {
+            Some(src) => format!(
+                "总输出效果链第 {} 个的侧链源已设为轨道 {}",
+                args.index, src
+            ),
+            None => format!("总输出效果链第 {} 个的侧链已清除", args.index),
+        })
     }
 
     pub(crate) fn set_param(
@@ -3485,6 +4470,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             block_size: BLOCK,
             tempo: 120.0,
             playing: true,
+            ..ProcessContext::default()
         };
 
         let mut mono: Vec<f32> = Vec::with_capacity(total_frames);
@@ -4071,6 +5057,69 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
                 args.track,
                 args.clip,
                 args.id,
+                parts.join("，")
+            )
+        })
+    }
+
+    /// 批量给多个音符写 / 清除装饰音与奏法标签（一次事务 = 一个撤销步）。
+    pub(crate) fn set_note_tags(
+        app: &AppHandle,
+        actor: &Actor,
+        args: SetNoteTagsArgs,
+    ) -> Result<String, String> {
+        if args.ids.is_empty() {
+            return Err("ids 为空：至少给一个音符 id".into());
+        }
+        let project = snapshot(app);
+        let clip = clip_of(&project, args.track, args.clip)?;
+        let missing: Vec<u64> = args
+            .ids
+            .iter()
+            .copied()
+            .filter(|id| !clip.notes.iter().any(|n| n.id == *id))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "轨道 {} 的片段 {} 上找不到音符 id：{:?}",
+                args.track, args.clip, missing
+            ));
+        }
+        let tag = NoteTag {
+            ornament: args.ornament.clone(),
+            articulation: args.articulation.clone(),
+        }
+        .normalized();
+        let clear = tag.is_empty();
+        let count = args.ids.len();
+        commands::run_agent_as(
+            app,
+            actor.clone(),
+            Command::SetNoteTags {
+                track: TrackId(args.track),
+                clip: ClipId(args.clip),
+                ids: args.ids,
+                tag: if clear { None } else { Some(tag.clone()) },
+            },
+        );
+        Ok(if clear {
+            format!(
+                "已清除轨道 {} 片段 {} 上 {} 颗音符的标签",
+                args.track, args.clip, count
+            )
+        } else {
+            let mut parts = Vec::new();
+            if let Some(v) = &tag.ornament {
+                parts.push(format!("装饰音 {v}"));
+            }
+            if let Some(v) = &tag.articulation {
+                parts.push(format!("奏法 {v}"));
+            }
+            format!(
+                "已批量标记轨道 {} 片段 {} 上的 {} 颗音符：{}",
+                args.track,
+                args.clip,
+                count,
                 parts.join("，")
             )
         })
@@ -4702,7 +5751,13 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
         actor: &Actor,
         args: TrackMetaArgs,
     ) -> Result<String, String> {
-        let pitch_range = match (args.min_pitch, args.max_pitch) {
+        let project = snapshot(app);
+        let existing_track = project
+            .track(TrackId(args.track))
+            .ok_or_else(|| format!("没有轨道 {}", args.track))?;
+        let existing = existing_track.meta.clone().unwrap_or_default();
+
+        let requested_pitch_range = match (args.min_pitch, args.max_pitch) {
             (Some(min), Some(max)) => Some(ai_daw_engine::model::PitchRange { min, max }),
             (None, None) => None,
             _ => return Err("音域要同时给 min_pitch 和 max_pitch（或都不给）".into()),
@@ -4736,17 +5791,39 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
                 ))
             }
         };
-        // `SetTrackMeta` 的语义是「整体替换 role / 音域 / 弯音范围」——只改 MPE 时绝不能带上它，
-        // 否则会把已有的分工与音域一起清掉。
-        let meta_requested =
-            args.role.is_some() || pitch_range.is_some() || args.pitch_bend_range.is_some();
+        let meta_requested = args.role.is_some()
+            || requested_pitch_range.is_some()
+            || args.pitch_bend_range.is_some();
+        let explicit_clear = args.clear || (!meta_requested && mpe.is_none());
+
         let mut commands = Vec::new();
-        if meta_requested {
+        if explicit_clear {
             commands.push(Command::SetTrackMeta {
                 track: TrackId(args.track),
-                role: args.role.clone(),
-                pitch_range,
-                pitch_bend_range: args.pitch_bend_range,
+                role: None,
+                pitch_range: None,
+                pitch_bend_range: None,
+            });
+            if args.clear && mpe.is_none() {
+                commands.push(Command::SetMpe {
+                    track: TrackId(args.track),
+                    config: None,
+                });
+            }
+        } else if meta_requested {
+            // 部分更新时保留未传入的字段；传空串 `role=""` 可单独清除分工。
+            let next_role = match &args.role {
+                Some(r) if r.trim().is_empty() => None,
+                Some(r) => Some(r.clone()),
+                None => existing.role,
+            };
+            let next_pitch_range = requested_pitch_range.or(existing.pitch_range);
+            let next_bend_range = args.pitch_bend_range.or(existing.pitch_bend_range);
+            commands.push(Command::SetTrackMeta {
+                track: TrackId(args.track),
+                role: next_role,
+                pitch_range: next_pitch_range,
+                pitch_bend_range: next_bend_range,
             });
         }
         if let Some(command) = mpe {
@@ -4757,9 +5834,13 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
         }
         let mut parts = Vec::new();
         if let Some(role) = &args.role {
-            parts.push(format!("分工 {role}"));
+            if role.trim().is_empty() {
+                parts.push("分工已清除".into());
+            } else {
+                parts.push(format!("分工 {role}"));
+            }
         }
-        if let Some(range) = pitch_range {
+        if let Some(range) = requested_pitch_range {
             parts.push(format!("音域 {}..={}", range.min, range.max));
         }
         if let Some(range) = args.pitch_bend_range {
@@ -4772,7 +5853,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
                 args.mpe_channels.unwrap_or(15)
             ));
         }
-        Ok(if parts.is_empty() {
+        Ok(if explicit_clear && parts.is_empty() {
             format!("轨道 {} 的编曲元数据已清除", args.track)
         } else {
             format!(
@@ -4855,6 +5936,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             .collect::<Result<Vec<_>, _>>()?;
         let added_count = added.len();
         events.extend(added);
+        let total_count = events.len();
         commands::run_agent_as(
             app,
             actor.clone(),
@@ -4864,8 +5946,8 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             },
         );
         Ok(format!(
-            "轨道 {} 追加了 {added_count} 条 MIDI 事件（现有 {} 条）",
-            args.track, added_count
+            "轨道 {} 追加了 {added_count} 条 MIDI 事件（现有 {total_count} 条）",
+            args.track
         ))
     }
 
@@ -5048,21 +6130,48 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
         Ok(format!("总输出增益已设为 {} dB", args.gain_db))
     }
 
+    pub(crate) fn set_pan_law(
+        app: &AppHandle,
+        actor: &Actor,
+        args: SetPanLawArgs,
+    ) -> Result<String, String> {
+        let pan_law = match args.pan_law.trim().to_ascii_lowercase().as_str() {
+            "linear" => ai_daw_engine::model::PanLaw::Linear,
+            "equal_power_3db" | "3db" | "-3db" => ai_daw_engine::model::PanLaw::EqualPower3db,
+            "equal_power_45db" | "4.5db" | "-4.5db" => ai_daw_engine::model::PanLaw::EqualPower45db,
+            "equal_power_0db" | "0db" => ai_daw_engine::model::PanLaw::EqualPower0db,
+            other => {
+                return Err(format!(
+                    "未知声像律「{other}」，请使用 linear / equal_power_3db / equal_power_45db / equal_power_0db"
+                ));
+            }
+        };
+        commands::run_agent_as(app, actor.clone(), Command::SetPanLaw(pan_law));
+        Ok(format!("工程声像律已设为 {:?}", pan_law))
+    }
+
     pub(crate) fn set_sends(
         app: &AppHandle,
         actor: &Actor,
         args: SetSendsArgs,
     ) -> Result<String, String> {
-        let sends = args
-            .sends
-            .into_iter()
-            .map(|s| ai_daw_engine::model::Send {
+        let mut sends = Vec::with_capacity(args.sends.len());
+        for s in args.sends {
+            let mode = match s.mode.as_deref().map(|m| m.trim().to_ascii_lowercase()) {
+                None => ai_daw_engine::model::SendMode::Post,
+                Some(m) if m.is_empty() || m == "post" => ai_daw_engine::model::SendMode::Post,
+                Some(m) if m == "pre" => ai_daw_engine::model::SendMode::Pre,
+                Some(other) => {
+                    return Err(format!("未知发送模式「{other}」，只支持 pre 或 post"));
+                }
+            };
+            sends.push(ai_daw_engine::model::Send {
                 target: TrackId(s.target),
                 gain_db: s.gain_db,
-                mode: Default::default(),
-                mute: false,
-            })
-            .collect();
+                mode,
+                mute: s.mute,
+            });
+        }
         commands::run_agent_as(
             app,
             actor.clone(),
@@ -5072,6 +6181,38 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             },
         );
         Ok(format!("轨道 {} 的发送已更新", args.track))
+    }
+
+    pub(crate) fn set_track_output(
+        app: &AppHandle,
+        actor: &Actor,
+        args: SetTrackOutputArgs,
+    ) -> Result<String, String> {
+        let project = snapshot(app);
+        let tid = TrackId(args.track);
+        let _ = track_or_err(&project, args.track)?;
+        let out_id = args.output.map(TrackId);
+        if let Some(dst) = out_id {
+            if dst == tid {
+                return Err("轨道不能将输出路由到自己".into());
+            }
+            let _ = track_or_err(&project, dst.0)?;
+            if ai_daw_engine::bus::would_create_route_cycle(&project, tid, dst) {
+                return Err(format!("将轨道 {} 输出路由到轨道 {} 会形成总线环路", args.track, dst.0));
+            }
+        }
+        commands::run_agent_as(
+            app,
+            actor.clone(),
+            Command::SetTrackOutput {
+                track: tid,
+                output: out_id,
+            },
+        );
+        match args.output {
+            Some(dst) => Ok(format!("轨道 {} 的输出已路由到总线轨道 {}", args.track, dst)),
+            None => Ok(format!("轨道 {} 的输出已恢复直通 Master", args.track)),
+        }
     }
 
     pub(crate) fn set_automation(
@@ -5282,6 +6423,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
 
     pub(crate) fn export_wav(app: &AppHandle, args: ExportArgs) -> Result<String, String> {
         let sample_rate = check_sample_rate_s(args.sample_rate.unwrap_or(FALLBACK_SAMPLE_RATE))?;
+        let wav_options = commands::parse_wav_options(args.bit_depth.as_deref(), args.dither)?;
         let path = args.path.clone();
         let mut inputs = commands::render_inputs(&app.state::<Arc<AppState>>());
         let range = resolve_beat_range(&inputs.project, args.start_beat, args.end_beat)?;
@@ -5300,7 +6442,8 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
         if buffer.frames() == 0 {
             return Err("导出范围为空（检查 start_beat / end_beat）".into());
         }
-        ai_daw_engine::wav::write_wav(&path, &buffer, sample_rate).map_err(|e| e.to_string())?;
+        ai_daw_engine::wav::write_wav_with_options(&path, &buffer, sample_rate, wav_options)
+            .map_err(|e| e.to_string())?;
         let range_note = range
             .map(|(start, end)| format!("（{start}..{end} 拍）"))
             .unwrap_or_default();
@@ -5569,9 +6712,108 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
         ))
     }
 
+    /// 为单条分轨构建渲染工程：
+    /// 1) 传递保留目标轨沿 `output` 与非静音 `sends` 的全部下游总线；
+    /// 2) 把外部侧链触发源（含作为总线时的上游馈入轨）标记为 `sidechain_only`；
+    /// 3) 默认清空 `master_effects`（除非 `include_master_effects = true`）。
+    pub(crate) fn prepare_stem_project(
+        project: &Project,
+        target: TrackId,
+        include_master_effects: bool,
+    ) -> (Project, Vec<TrackId>) {
+        let mut active: HashSet<TrackId> = HashSet::from([target]);
+        loop {
+            let mut changed = false;
+            for t in &project.tracks {
+                if !active.contains(&t.id) {
+                    continue;
+                }
+                if let Some(out_id) = t.output {
+                    if active.insert(out_id) {
+                        changed = true;
+                    }
+                }
+                for send in &t.sends {
+                    if !send.mute && active.insert(send.target) {
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut sidechain_triggers: HashSet<TrackId> = HashSet::new();
+        for t in &project.tracks {
+            if !active.contains(&t.id) {
+                continue;
+            }
+            for fx in &t.effects {
+                if !fx.enabled {
+                    continue;
+                }
+                if let Some(sc) = fx.sidechain {
+                    if !active.contains(&sc.track) {
+                        sidechain_triggers.insert(sc.track);
+                    }
+                }
+            }
+        }
+        if include_master_effects {
+            for fx in &project.master_effects {
+                if !fx.enabled {
+                    continue;
+                }
+                if let Some(sc) = fx.sidechain {
+                    if !active.contains(&sc.track) {
+                        sidechain_triggers.insert(sc.track);
+                    }
+                }
+            }
+        }
+        // 若侧链触发源本身是子混音总线，拉入其上游馈入轨（也仅作侧链触发，不混入分轨）。
+        loop {
+            let mut changed = false;
+            for t in &project.tracks {
+                if active.contains(&t.id) || sidechain_triggers.contains(&t.id) {
+                    continue;
+                }
+                let feeds_sc_out = t
+                    .output
+                    .is_some_and(|out_id| sidechain_triggers.contains(&out_id));
+                let feeds_sc_send = t
+                    .sends
+                    .iter()
+                    .any(|s| !s.mute && sidechain_triggers.contains(&s.target));
+                if feeds_sc_out || feeds_sc_send {
+                    sidechain_triggers.insert(t.id);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut stem_project = project.clone();
+        if !include_master_effects {
+            stem_project.master_effects.clear();
+        }
+        for candidate in &mut stem_project.tracks {
+            candidate.mixer.solo = false;
+            let keep = active.contains(&candidate.id) || sidechain_triggers.contains(&candidate.id);
+            candidate.mixer.mute = !keep;
+        }
+        let mut sc_list: Vec<TrackId> = sidechain_triggers.into_iter().collect();
+        sc_list.sort_by_key(|id| id.0);
+        (stem_project, sc_list)
+    }
+
     /// 逐轨导出 WAV + 响度清单，写入 `<dir>/stems.json`。
     pub(crate) fn export_stems(app: &AppHandle, args: ExportStemsArgs) -> Result<String, String> {
         let sample_rate = check_sample_rate_s(args.sample_rate.unwrap_or(FALLBACK_SAMPLE_RATE))?;
+        let wav_options = commands::parse_wav_options(args.bit_depth.as_deref(), args.dither)?;
         let state = app.state::<Arc<AppState>>();
         let base = commands::render_inputs(&state);
         let project = base.project.clone();
@@ -5623,13 +6865,6 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             None => project.tracks.iter().map(|track| track.id.0).collect(),
         };
 
-        // 分轨要保留「发送到总线」的效果：总线本身通常没有片段，别把它一起静音。
-        let send_targets: HashSet<u64> = project
-            .tracks
-            .iter()
-            .flat_map(|track| track.sends.iter().map(|send| send.target.0))
-            .collect();
-
         let mut used_names = HashSet::new();
         used_names.insert("stems.json".to_string());
         if args.include_mix {
@@ -5650,14 +6885,8 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
                 continue;
             }
 
-            let mut stem_project = project.clone();
-            let target = track.id.0;
-            for candidate in &mut stem_project.tracks {
-                candidate.mixer.solo = false;
-                let is_target = candidate.id.0 == target;
-                let is_bus = send_targets.contains(&candidate.id.0) && candidate.clips.is_empty();
-                candidate.mixer.mute = !(is_target || is_bus);
-            }
+            let (stem_project, sidechain_only) =
+                prepare_stem_project(&project, track.id, args.include_master_effects);
             let inputs = commands::RenderInputs {
                 project: stem_project,
                 catalog: base.catalog.clone(),
@@ -5667,7 +6896,8 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             };
             let render_warnings = Arc::clone(&inputs.warnings);
             // 留 0.5s 尾巴，避免把总线上的混响/延迟硬切掉。
-            let rendered = commands::render_offline(inputs, sample_rate, 0.5);
+            let rendered =
+                commands::render_offline_with_sidechain(inputs, sample_rate, 0.5, &sidechain_only);
             let buffer = match range {
                 Some((start, end)) => {
                     slice_render_by_beats(&rendered, &transport, sample_rate, start, end, 0.5)
@@ -5689,8 +6919,13 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             };
             let stem_name = cue_sheet::safe_file_name(&stem_name, &format!("track-{}", track.id.0));
             let path = cue_sheet::unique_stem_path(&dir, &stem_name, &mut used_names);
-            ai_daw_engine::wav::write_wav(path.to_string_lossy().as_ref(), &buffer, sample_rate)
-                .map_err(|error| error.to_string())?;
+            ai_daw_engine::wav::write_wav_with_options(
+                path.to_string_lossy().as_ref(),
+                &buffer,
+                sample_rate,
+                wav_options,
+            )
+            .map_err(|error| error.to_string())?;
 
             let mut render_warnings = render_warnings.lock().unwrap().clone();
             warnings.append(&mut render_warnings);
@@ -5735,10 +6970,11 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
                     ai_daw_analysis::analyze(buffer.data(), buffer.channels(), sample_rate as f64)
                         .map_err(|error| error.to_string())?;
                 let path = dir.join("mix.wav");
-                ai_daw_engine::wav::write_wav(
+                ai_daw_engine::wav::write_wav_with_options(
                     path.to_string_lossy().as_ref(),
                     &buffer,
                     sample_rate,
+                    wav_options,
                 )
                 .map_err(|error| error.to_string())?;
                 warnings.extend(render_warnings.lock().unwrap().clone());
@@ -5813,7 +7049,6 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
         app: &AppHandle,
         args: MasterExportArgs,
     ) -> Result<String, String> {
-        let path = args.path.clone();
         let options = ai_daw_mastering::MasterOptions {
             target_lufs: args
                 .target_lufs
@@ -5823,6 +7058,23 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
                 .unwrap_or(ai_daw_mastering::DEFAULT_CEILING_DBTP),
             stereo_width: args.stereo_width.unwrap_or(ai_daw_mastering::DEFAULT_WIDTH),
         };
+        if args.as_track {
+            let outcome = crate::ai::master_to_track(app, &options)?;
+            return json_s(&MasterExport {
+                path: outcome.path,
+                as_track: true,
+                message: Some(outcome.message),
+                report: outcome.report,
+            });
+        }
+        let path = args
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "as_track=false 时必须提供输出 WAV 的 path".to_string())?
+            .to_string();
+        let wav_options = commands::parse_wav_options(args.bit_depth.as_deref(), args.dither)?;
         let sample_rate = FALLBACK_SAMPLE_RATE;
         let inputs = commands::render_inputs(&app.state::<Arc<AppState>>());
         let buffer = commands::render_offline(inputs, sample_rate, 0.5);
@@ -5833,8 +7085,14 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
         let mut out =
             ai_daw_engine::audio::AudioBuffer::silence(channels, processed.len() / channels);
         out.data_mut().copy_from_slice(&processed);
-        ai_daw_engine::wav::write_wav(&path, &out, sample_rate).map_err(|e| e.to_string())?;
-        json_s(&MasterExport { path, report })
+        ai_daw_engine::wav::write_wav_with_options(&path, &out, sample_rate, wav_options)
+            .map_err(|e| e.to_string())?;
+        json_s(&MasterExport {
+            path,
+            as_track: false,
+            message: None,
+            report,
+        })
     }
 
     pub(crate) fn separate_stems(app: &AppHandle, args: SeparateArgs) -> Result<String, String> {
@@ -6321,17 +7579,85 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
         json_s(&crate::capabilities::report(app))
     }
 
-    /// 当前 AI 任务状态（是否在跑、进度、消息）。
+    /// 当前 AI 任务状态（是否在跑、进度、消息），涵盖常规 AI / 歌声合成 / SVC / 写歌引擎 / 转谱 / 运行时安装。
     pub(crate) fn get_ai_status(app: &AppHandle) -> Result<String, String> {
         let state = app.state::<Arc<AppState>>();
-        json_s(&crate::ai::ai_status(state))
+        let ai = crate::ai::ai_status(app.state::<Arc<AppState>>());
+        let singing = state.singing.status();
+        let svc = state.svc.status();
+        let yue_compose = crate::yue_engine::composing();
+        let yue_transcribe = crate::yue_transcribe::busy();
+        let runtime_install = crate::runtimes::ai_runtime_busy();
+        let running = ai.running
+            || singing.running
+            || svc.running
+            || yue_compose
+            || yue_transcribe
+            || runtime_install;
+        let mut kind = ai.kind.clone();
+        if kind.is_none() {
+            kind = if singing.running {
+                Some("sing_song".into())
+            } else if svc.running {
+                Some("swap_voice".into())
+            } else if yue_compose {
+                Some("compose_song".into())
+            } else if yue_transcribe {
+                Some("transcribe_score".into())
+            } else if runtime_install {
+                Some("install_runtime".into())
+            } else {
+                None
+            };
+        }
+        let progress = if ai.running {
+            ai.progress
+        } else if singing.running {
+            singing.progress
+        } else if svc.running {
+            svc.progress
+        } else {
+            0.0
+        };
+        let message = ai
+            .message
+            .clone()
+            .or_else(|| singing.message.clone())
+            .or_else(|| svc.message.clone());
+        json_s(&serde_json::json!({
+            "running": running,
+            "kind": kind,
+            "progress": progress,
+            "message": message,
+            "tasks": {
+                "ai": ai,
+                "singing": singing,
+                "svc": svc,
+                "yue_compose": yue_compose,
+                "yue_transcribe": yue_transcribe,
+                "runtime_install": runtime_install,
+            }
+        }))
     }
 
-    /// 取消当前 AI 任务（下一次进度回调时停下，已写入的内容不回滚）。
+    /// 取消当前 AI 任务（覆盖常规 AI / 歌声合成 / SVC / 转谱 / 运行时安装，以及正在生成的写歌引擎）。
     pub(crate) fn cancel_ai_task(app: &AppHandle) -> Result<String, String> {
         let state = app.state::<Arc<AppState>>();
-        crate::ai::ai_cancel(state);
-        Ok("已请求取消：当前 AI 任务会在下一次进度回调时停下。已写进工程的部分不会自动回滚，必要时 undo。".into())
+        crate::ai::ai_cancel(app.state::<Arc<AppState>>());
+        state.singing.cancel();
+        state.svc.cancel();
+        crate::yue_transcribe::ai_yue_transcribe_cancel();
+        crate::runtimes::ai_runtime_cancel();
+        let mut stopped_yue = false;
+        if crate::yue_engine::composing() {
+            crate::yue_engine::ai_yue_compose_cancel(app.clone());
+            stopped_yue = true;
+        }
+        Ok(if stopped_yue {
+            "已取消当前 AI 任务，并已中止正在生成的写歌引擎。已写进工程的部分不会自动回滚，必要时 undo。".into()
+        } else {
+            "已请求取消所有运行中的 AI 任务（音频工具 / 歌声合成 / 音色替换 / 转谱 / 运行时安装）。已写进工程的部分不会自动回滚，必要时 undo。".into()
+        })
     }
 
     /// 执行后端现状：偏好 / 当前 / 推荐 / 各后端可用性与运行时就位情况。
@@ -6356,9 +7682,18 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
     }
 
     /// **高风险**：下载并安装一个推理运行时（几十到几百 MB）。
-    pub(crate) fn install_runtime(app: &AppHandle, args: RuntimeIdArgs) -> Result<String, String> {
+    pub(crate) fn install_runtime(
+        app: &AppHandle,
+        args: InstallRuntimeArgs,
+    ) -> Result<String, String> {
+        if !args.confirm {
+            return Err("拒绝执行：install_runtime 会联网下载并安装推理运行时，必须由用户明确同意并传 confirm=true。".into());
+        }
         crate::runtimes::ai_runtime_install(app.clone(), args.id.clone())?;
-        Ok(format!("运行时 {} 已安装", args.id))
+        Ok(format!(
+            "已开始在后台下载并安装运行时 {}；用 list_runtimes 或 get_ai_status 查看进度。",
+            args.id
+        ))
     }
 
     /// 移除一个已安装的运行时（释放磁盘）。
@@ -6675,7 +8010,10 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             tool_def!("get_transport", "读取传输状态：是否可用、是否播放、播放头位置（帧）、采样率、是否循环。"),
             tool_def!("list_plugins", "列出**当前可用的全部乐器与效果器**（内置 + 本机扫描到的 VST3/CLAP），每条带分类（bass / drums / reverb / dynamics…）、一句话音色描述、推荐分工与建议音域。挑音色、挑效果器、或不确定某个插件是什么时先调它；`kind` 只看乐器/效果器，`query` 按关键词过滤。", ListPluginsArgs),
             tool_def!("rescan_plugins", "重新扫描本机插件目录（装完新插件后调用），完成后 `list_plugins` 就能看到新装的东西。较慢。"),
-            tool_def!("describe_plugin", "看**单个**插件的详情：分类与音色描述，加上它的**全部音色参数**（id / 名称 / 范围 / 默认值）与**用户预设**（名字 + 参数快照），以及用法提示。渐进披露的第二层——`list_plugins` 只给描述，这里才展开参数与预设。内置合成器还会列出出厂音色目录。", DescribePluginArgs),
+            tool_def!("describe_plugin", "看**单个**插件的详情：分类与音色描述，加上它的**全部音色参数**（id / 名称 / 范围 / 默认值 / 单位 / 分组 / 离散档位）与**用户预设** / **出厂预设**，以及用法提示。渐进披露的第二层——`list_plugins` 只给描述，这里才展开参数与预设。", DescribePluginArgs),
+            tool_def!("format_plugin_param", "把插件某个参数值格式化成人话显示（如 `440.00 Hz` / `-6.0 dB` / `Sine`），避免凭空猜归一化旋钮对应多少物理量。", FormatPluginParamArgs),
+            tool_def!("list_factory_presets", "列出插件（第三方 VST3/CLAP/AU 或内置合成器）的**出厂预设**目录（index / unit_id / name），支持按关键词过滤。", ListFactoryPresetsArgs),
+            tool_def!("load_factory_preset", "按 `index` 加载第三方插件自报的出厂预设，作用于轨道乐器、轨道效果器或主总线（`master=true`）效果器，并把预设状态保存进工程。", LoadFactoryPresetArgs),
             tool_def!("list_synth_presets", "列出内置合成器的**出厂音色**（36 条，9 类）：id / 中文名 / 分类 / 一句话描述 / 完整参数补丁。捏音色时先看这里，用 preview_synth 试听，再用 set_params(track, params, reset=true) 落地。", ListSynthPresetsArgs),
             tool_def!("search_plugin_store", "搜索**可下载**的插件（插件管理器的注册表，不是本机已装目录）。与 find_instrument 同一套语义查询（中英文都行），返回 slug / 名称 / 作者 / 介绍 / 是否已装 / 可用格式 / 体积 / 匹配理由，并附一组**不下载也能用**的替代方案（alternatives）。**只读，不下载**——查到后先把选项和替代方案告诉用户，问要不要装；不要自行安装。", SearchPluginStoreArgs),
             tool_def!("install_plugin", "**高风险**：从注册表下载并解压安装一个插件（会真的联网下载可执行代码）。**只有用户在当前对话中明确同意后才能调用**，且必须传 `confirm=true`；否则调用会被拒绝。不确定 slug 时先用 search_plugin_store。", InstallPluginArgs),
@@ -6707,6 +8045,15 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             tool_def!("set_effect_param", "设置轨道效果链里第 `index` 个效果器的一个参数（参数 id 用 describe_plugin 查）。改多个参数请用 set_effect_params。", EffectParamArgs),
             tool_def!("set_effect_params", "**一次写入**效果器的一整组参数（一个撤销步）——调混响/延迟/压缩的主入口。未知参数在插件侧会被忽略，先用 describe_plugin 核对 id。", EffectParamsArgs),
             tool_def!("move_effect", "调整效果器在效果链里的顺序（0 起）：`from` → `to`。", MoveEffectArgs),
+            tool_def!("set_effect_enabled", "启用 / 旁通轨道效果链里的第 `index` 个效果器（A/B 对比用）。", EffectEnabledArgs),
+            tool_def!("set_effect_sidechain", "为轨道效果链里的第 `index` 个效果器指定或清除侧链源轨道（省略 `source` = 清除）。", EffectSidechainArgs),
+            tool_def!("add_master_effect", "把效果器追加到总输出（Master）效果链末尾（接受 id 或名字）。", MasterEffectArgs),
+            tool_def!("remove_master_effect", "移除总输出（Master）效果链里第 `index` 个效果器（0 起）。", MasterEffectIndexArgs),
+            tool_def!("move_master_effect", "调整总输出（Master）效果链里的顺序（0 起）：`from` → `to`。", MoveMasterEffectArgs),
+            tool_def!("set_master_effect_param", "设置总输出（Master）效果链第 `index` 个效果器的一个参数。", MasterEffectParamArgs),
+            tool_def!("set_master_effect_params", "**一次写入**总输出（Master）效果链第 `index` 个效果器的整组参数（一个撤销步）。", MasterEffectParamsArgs),
+            tool_def!("set_master_effect_enabled", "启用 / 旁通总输出（Master）效果链第 `index` 个效果器。", MasterEffectEnabledArgs),
+            tool_def!("set_master_effect_sidechain", "为总输出（Master）效果链第 `index` 个效果器指定或清除侧链源轨道。", MasterEffectSidechainArgs),
             tool_def!("add_clip", "在轨道上新增一个 MIDI 片段；返回新片段 id。", ClipArgs),
             tool_def!("remove_clip", "删除一个片段。", ClipRefArgs),
             tool_def!("add_note", "在片段的指定位置新增一个音符。", NoteArgs),
@@ -6714,7 +8061,8 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             tool_def!("add_notes", "一次写入一组音符（**一次事务 = 一条撤销记录**，最多 5000 个）。返回新增的 id 与片段摘要；编曲请优先用它而不是循环 add_note。", NotesArgs),
             tool_def!("replace_notes", "**原子替换**片段内的全部音符（空数组 = 清空片段）。返回片段摘要。", NotesArgs),
             tool_def!("update_notes", "按**稳定 id** 批量改写音符（只改给出的字段）；删过音符之后 id 仍然指得准。", UpdateNotesArgs),
-            tool_def!("set_note_tag", "给单个音符写 / 清除装饰音与奏法标签（工程级 `note_tags`，**不改变播放**）。装饰音标签会被 `analyze_harmony` 自动读取并标成 `ornament`。", SetNoteTagArgs),
+            tool_def!("set_note_tag", "给单个音符写 / 清除装饰音与奏法标签（工程级 `note_tags`：装饰音用于和声分析，奏法会按轨道 `articulations` 映射在播放前发 keyswitch/CC）。", SetNoteTagArgs),
+            tool_def!("set_note_tags", "批量给一组音符写 / 清除装饰音与奏法标签（一次事务 = 一个撤销步）。", SetNoteTagsArgs),
             tool_def!("remove_notes", "按**稳定 id** 批量删除音符。", NoteIdsArgs),
             tool_def!("transpose_notes", "批量移调（半音），可限定拍范围。", TransposeArgs),
             tool_def!("set_note_velocity", "批量设置力度：`value` 固定值 / `from`+`to` 渐变 / `scale` 相对缩放（三选一），可限定拍范围；`grid`+`beat` 可按拍位过滤（例：grid=1.0、beat=0.5 只改反拍）。", VelocityArgs),
@@ -6752,8 +8100,10 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             tool_def!("set_mute", "设置轨道静音。", ToggleArgs),
             tool_def!("set_solo", "设置轨道独奏。", ToggleArgs),
             tool_def!("set_master_gain", "设置总输出增益（dB）。", MasterGainArgs),
-            tool_def!("set_sends", "设置轨道发送列表（整体替换；空数组 = 清空）。目标通常是一条总线轨道。", SetSendsArgs),
-            tool_def!("set_automation", "设置一条自动化车道（参数 `gain_db` / `pan` / `cc:<0..=127>`（MIDI 控制变化，值 0..127），或 `inst:<参数id>`（轨道乐器）/ `fx<i>:<参数id>`（效果链第 i 个，i 从 0 起）；整体替换该曲线，空 points = 删除）。", SetAutomationArgs),
+            tool_def!("set_pan_law", "设置混音台声像律（linear / equal_power_3db / equal_power_45db / equal_power_0db）。", SetPanLawArgs),
+            tool_def!("set_sends", "设置轨道发送列表（整体替换；空数组 = 清空）。支持 `mode: post|pre` 与 `mute`。", SetSendsArgs),
+            tool_def!("set_track_output", "设置轨道子混音输出总线（编组/Bus 路由）；省略 `output` 恢复直通 Master 总输出，自动拦截环路。", SetTrackOutputArgs),
+            tool_def!("set_automation", "设置一条自动化车道（参数 `gain_db` / `pan` / `cc:<0..=127>` 或 `cc:<0..=15>:<0..=127>` / `at:<0..=15>`，或 `inst:<参数id>` / `fx<i>:<参数id>`；整体替换该曲线，空 points = 删除）。", SetAutomationArgs),
             tool_def!("aidaw_help", "取回某个能力域的用法文档（渐进式披露）：留空给索引，按域取细则。", HelpArgs),
             tool_def!("aidaw_call", "网关：用「操作名 + JSON 参数」调用任意工具，例如 op=\"add_notes\"、args={...}。适合只接两条工具（本工具 + aidaw_help）的客户端；效果与直接调用那个工具完全一致。不能调用 aidaw_call 自己。", CallArgs),
             tool_def!("undo", "撤销最后一次编辑。"),
@@ -6768,7 +8118,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             tool_def!("analyze_project", "离线渲染并分析：积分响度 LUFS、响度范围 LRA、采样/真峰值、RMS 与平均幅度谱。可用 `start_beat` / `end_beat` 只分析一段，用 `tracks` 只分析指定轨道。", AnalyzeArgs),
             tool_def!("export_wav", "把工程离线渲染并导出为 WAV；返回写入路径。可用 `start_beat` / `end_beat` 只导出一段，用 `tracks` 只导出指定轨道。", ExportArgs),
             tool_def!("export_stems", "按轨导出 WAV 分轨到 `dir`，并写 `stems.json` 清单：每轨的 path / startFrame / frames / gain / pan / LUFS / LRA / 真峰值 / RMS，可选同时导出 `mix.wav`。时间可用 `start_beat`/`end_beat` 或直接给影片时间 `start_seconds`/`end_seconds`；起始帧由速度表换算，供 ffmpeg / Web Audio 直接对位。串行渲染，轨道越多越慢。", ExportStemsArgs),
-            tool_def!("master_project", "对整个工程做一次母带处理（响度归一 + 真峰值限幅 + 立体声宽度），把结果写成 WAV 文件；返回处理前后的响度与真峰值，以及写入路径。", MasterExportArgs),
+            tool_def!("master_project", "对整个工程做一次母带处理（响度归一 + 真峰值限幅 + 立体声宽度）：默认导出 WAV 到 `path`；传 `as_track=true` 则落到工程末尾一条新「母带」音频轨供 A/B 对比。", MasterExportArgs),
             tool_def!("separate_stems", "音源分离：把指定轨道的第一段音频拆成多条分轨，插到源轨道下面（一次事务，可整体撤销）。`model` 缺省为 4 分轨的 `htdemucs-ort-v1`；`htdemucs-6s` 出 6 分轨（+吉他/钢琴）。需要已安装对应模型（在「管理器 → 可下载」下载）。", SeparateArgs),
             tool_def!("detect_tempo", "节拍检测：对指定轨道的第一段音频跑 Beat This!，推出单一全局 BPM + 拍号写入工程，并把该片段对齐到小节线。需要已安装 Beat This! 模型。", DetectTempoArgs),
             tool_def!("list_voices", "人声音色库：列出全部条目（id / 名字 / 描述 / 标签 / 时长）。唱歌前先看这里有没有现成声线。"),
@@ -6802,7 +8152,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             tool_def!("get_ai_backend", "推理后端现状：偏好 / 当前实际使用 / 硬件推荐，以及每个后端（cpu / coreml / directml / cuda12 / cuda13）是否可用、运行时是否就位、还差多少字节。"),
             tool_def!("set_ai_backend", "保存推理后端偏好（cpu / coreml / directml / cuda12 / cuda13）。运行时没装时返回里会提示去 `install_runtime`；已加载的运行时要重启应用才换。", SetBackendArgs),
             tool_def!("list_runtimes", "列出可安装 / 已安装的推理运行时（ONNX Runtime 等）及其 id、体积、是否已装、下载源。"),
-            tool_def!("install_runtime", "**高风险**：从互联网下载并安装一个推理运行时（几十到几百 MB）。**只有用户明确同意后才能调用**；不确定先 list_runtimes。", RuntimeIdArgs),
+            tool_def!("install_runtime", "**高风险**：从互联网下载并安装一个推理运行时（几十到几百 MB）。**只有用户明确同意后才能调用，且必须传 `confirm=true`**；不确定先 list_runtimes。", InstallRuntimeArgs),
             tool_def!("remove_runtime", "移除一个已安装的推理运行时，释放磁盘；之后依赖它的后端会不可用。", RuntimeIdArgs),
             tool_def!("remove_model", "删除一个已下载的本地 AI 模型权重（释放磁盘）。用 list_models 查 id。", ModelIdArgs),
             tool_def!("start_yue_engine", "启动写歌引擎（首次要加载几分钟），返回引擎状态。生成前必须先 ready。", StartYueEngineArgs),
@@ -6857,6 +8207,9 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             "list_plugins" => list_plugins(app, parse_args(args)?),
             "rescan_plugins" => rescan_plugins(app),
             "describe_plugin" => describe_plugin(app, parse_args(args)?),
+            "format_plugin_param" => format_plugin_param(app, parse_args(args)?),
+            "list_factory_presets" => list_factory_presets(app, parse_args(args)?),
+            "load_factory_preset" => load_factory_preset(app, actor, parse_args(args)?),
             "list_synth_presets" => list_synth_presets(parse_args(args)?),
             "find_instrument" => find_instrument(app, parse_args(args)?),
             "search_plugin_store" => search_plugin_store(app, parse_args(args)?),
@@ -6888,6 +8241,15 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             "set_effect_param" => set_effect_param(app, actor, parse_args(args)?),
             "set_effect_params" => set_effect_params(app, actor, parse_args(args)?),
             "move_effect" => move_effect(app, actor, parse_args(args)?),
+            "set_effect_enabled" => set_effect_enabled(app, actor, parse_args(args)?),
+            "set_effect_sidechain" => set_effect_sidechain(app, actor, parse_args(args)?),
+            "add_master_effect" => add_master_effect(app, actor, parse_args(args)?),
+            "remove_master_effect" => remove_master_effect(app, actor, parse_args(args)?),
+            "move_master_effect" => move_master_effect(app, actor, parse_args(args)?),
+            "set_master_effect_param" => set_master_effect_param(app, actor, parse_args(args)?),
+            "set_master_effect_params" => set_master_effect_params(app, actor, parse_args(args)?),
+            "set_master_effect_enabled" => set_master_effect_enabled(app, actor, parse_args(args)?),
+            "set_master_effect_sidechain" => set_master_effect_sidechain(app, actor, parse_args(args)?),
             "add_clip" => add_clip(app, actor, parse_args(args)?),
             "remove_clip" => remove_clip(app, actor, parse_args(args)?),
             "add_note" => add_note(app, actor, parse_args(args)?),
@@ -6895,6 +8257,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             "replace_notes" => replace_notes(app, actor, parse_args(args)?),
             "update_notes" => update_notes(app, actor, parse_args(args)?),
             "set_note_tag" => set_note_tag(app, actor, parse_args(args)?),
+            "set_note_tags" => set_note_tags(app, actor, parse_args(args)?),
             "remove_notes" => remove_notes(app, actor, parse_args(args)?),
             "transpose_notes" => transpose_notes(app, actor, parse_args(args)?),
             "set_note_velocity" => set_note_velocity(app, actor, parse_args(args)?),
@@ -6929,7 +8292,9 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             "set_mute" => set_mute(app, actor, parse_args(args)?),
             "set_solo" => set_solo(app, actor, parse_args(args)?),
             "set_master_gain" => set_master_gain(app, actor, parse_args(args)?),
+            "set_pan_law" => set_pan_law(app, actor, parse_args(args)?),
             "set_sends" => set_sends(app, actor, parse_args(args)?),
+            "set_track_output" => set_track_output(app, actor, parse_args(args)?),
             "set_automation" => set_automation(app, actor, parse_args(args)?),
             "aidaw_help" => aidaw_help(parse_args(args)?),
             "aidaw_call" => aidaw_call(app, actor, parse_args(args)?),
@@ -7157,6 +8522,55 @@ impl DawMcpServer {
             .await
             .map_err(|e| fail(e.to_string()))?
             .map_err(fail)
+    }
+
+    #[tool(
+        description = "把插件某个参数值格式化成人类可读文本（如 `440.00 Hz` / `-6.0 dB` / `Sine`），适合校准 VST3 归一化旋钮或确认档位。"
+    )]
+    async fn format_plugin_param(
+        &self,
+        Parameters(args): Parameters<FormatPluginParamArgs>,
+    ) -> Result<String, ErrorData> {
+        let app = self.app.clone();
+        crate::tauri_api::async_runtime::spawn_blocking(move || {
+            tools::format_plugin_param(&app, args)
+        })
+        .await
+        .map_err(|e| fail(e.to_string()))?
+        .map_err(fail)
+    }
+
+    #[tool(
+        description = "列出插件（第三方 VST3/CLAP/AU 或内置合成器）自报的出厂预设目录（index / unit_id / name），支持按关键词过滤。"
+    )]
+    async fn list_factory_presets(
+        &self,
+        Parameters(args): Parameters<ListFactoryPresetsArgs>,
+    ) -> Result<String, ErrorData> {
+        let app = self.app.clone();
+        crate::tauri_api::async_runtime::spawn_blocking(move || {
+            tools::list_factory_presets(&app, args)
+        })
+        .await
+        .map_err(|e| fail(e.to_string()))?
+        .map_err(fail)
+    }
+
+    #[tool(
+        description = "按 `index` 加载第三方插件的出厂预设（可指定轨道乐器、轨道效果器或 `master=true` 主总线效果器），并把插件状态落盘进工程。"
+    )]
+    async fn load_factory_preset(
+        &self,
+        Parameters(args): Parameters<LoadFactoryPresetArgs>,
+    ) -> Result<String, ErrorData> {
+        let app = self.app.clone();
+        let actor = self.actor();
+        crate::tauri_api::async_runtime::spawn_blocking(move || {
+            tools::load_factory_preset(&app, &actor, args)
+        })
+        .await
+        .map_err(|e| fail(e.to_string()))?
+        .map_err(fail)
     }
 
     #[tool(
@@ -7461,6 +8875,86 @@ impl DawMcpServer {
         tools::move_effect(&self.app, &self.actor(), args).map_err(fail)
     }
 
+    #[tool(description = "启用 / 旁通轨道效果链里的第 `index` 个效果器（A/B 对比用）。")]
+    fn set_effect_enabled(
+        &self,
+        Parameters(args): Parameters<EffectEnabledArgs>,
+    ) -> Result<String, ErrorData> {
+        tools::set_effect_enabled(&self.app, &self.actor(), args).map_err(fail)
+    }
+
+    #[tool(
+        description = "为轨道效果链里的第 `index` 个效果器指定或清除侧链源轨道（省略 `source` = 清除）。"
+    )]
+    fn set_effect_sidechain(
+        &self,
+        Parameters(args): Parameters<EffectSidechainArgs>,
+    ) -> Result<String, ErrorData> {
+        tools::set_effect_sidechain(&self.app, &self.actor(), args).map_err(fail)
+    }
+
+    #[tool(
+        description = "把效果器追加到总输出（Master）效果链末尾（接受 id 或名字，用 list_plugins 看有哪些）。"
+    )]
+    fn add_master_effect(
+        &self,
+        Parameters(args): Parameters<MasterEffectArgs>,
+    ) -> Result<String, ErrorData> {
+        tools::add_master_effect(&self.app, &self.actor(), args).map_err(fail)
+    }
+
+    #[tool(description = "移除总输出（Master）效果链里第 `index` 个效果器（0 起）。")]
+    fn remove_master_effect(
+        &self,
+        Parameters(args): Parameters<MasterEffectIndexArgs>,
+    ) -> Result<String, ErrorData> {
+        tools::remove_master_effect(&self.app, &self.actor(), args).map_err(fail)
+    }
+
+    #[tool(description = "调整总输出（Master）效果链里的顺序（0 起）：`from` → `to`。")]
+    fn move_master_effect(
+        &self,
+        Parameters(args): Parameters<MoveMasterEffectArgs>,
+    ) -> Result<String, ErrorData> {
+        tools::move_master_effect(&self.app, &self.actor(), args).map_err(fail)
+    }
+
+    #[tool(description = "设置总输出（Master）效果链第 `index` 个效果器的一个参数。")]
+    fn set_master_effect_param(
+        &self,
+        Parameters(args): Parameters<MasterEffectParamArgs>,
+    ) -> Result<String, ErrorData> {
+        tools::set_master_effect_param(&self.app, &self.actor(), args).map_err(fail)
+    }
+
+    #[tool(
+        description = "**一次写入**总输出（Master）效果链第 `index` 个效果器的整组参数（一个撤销步）。"
+    )]
+    fn set_master_effect_params(
+        &self,
+        Parameters(args): Parameters<MasterEffectParamsArgs>,
+    ) -> Result<String, ErrorData> {
+        tools::set_master_effect_params(&self.app, &self.actor(), args).map_err(fail)
+    }
+
+    #[tool(description = "启用 / 旁通总输出（Master）效果链第 `index` 个效果器。")]
+    fn set_master_effect_enabled(
+        &self,
+        Parameters(args): Parameters<MasterEffectEnabledArgs>,
+    ) -> Result<String, ErrorData> {
+        tools::set_master_effect_enabled(&self.app, &self.actor(), args).map_err(fail)
+    }
+
+    #[tool(
+        description = "为总输出（Master）效果链第 `index` 个效果器指定或清除侧链源轨道（省略 `source` = 清除）。"
+    )]
+    fn set_master_effect_sidechain(
+        &self,
+        Parameters(args): Parameters<MasterEffectSidechainArgs>,
+    ) -> Result<String, ErrorData> {
+        tools::set_master_effect_sidechain(&self.app, &self.actor(), args).map_err(fail)
+    }
+
     // ---- 片段与音符 ----
 
     #[tool(description = "在轨道上新增一个 MIDI 片段；返回新片段 id。")]
@@ -7507,13 +9001,23 @@ impl DawMcpServer {
     }
 
     #[tool(
-        description = "给单个音符写 / 清除装饰音与奏法标签（工程级 `note_tags`，不改变播放）。装饰音标签会被 `analyze_harmony` 自动读取并标成 `ornament`。"
+        description = "给单个音符写 / 清除装饰音与奏法标签（工程级 `note_tags`：装饰音用于和声分析，奏法会按轨道 `articulations` 映射触发 keyswitch/CC）。"
     )]
     fn set_note_tag(
         &self,
         Parameters(args): Parameters<SetNoteTagArgs>,
     ) -> Result<String, ErrorData> {
         tools::set_note_tag(&self.app, &self.actor(), args).map_err(fail)
+    }
+
+    #[tool(
+        description = "批量给一组音符写 / 清除装饰音与奏法标签（一次事务 = 一个撤销步）。"
+    )]
+    fn set_note_tags(
+        &self,
+        Parameters(args): Parameters<SetNoteTagsArgs>,
+    ) -> Result<String, ErrorData> {
+        tools::set_note_tags(&self.app, &self.actor(), args).map_err(fail)
     }
 
     #[tool(description = "按稳定 id 批量删除音符。")]
@@ -7824,13 +9328,30 @@ impl DawMcpServer {
         tools::set_master_gain(&self.app, &self.actor(), args).map_err(fail)
     }
 
-    #[tool(description = "设置轨道发送列表（整体替换；空数组 = 清空）。目标通常是一条总线轨道。")]
+    #[tool(
+        description = "设置混音台声像律（linear / equal_power_3db / equal_power_45db / equal_power_0db）。"
+    )]
+    fn set_pan_law(&self, Parameters(args): Parameters<SetPanLawArgs>) -> Result<String, ErrorData> {
+        tools::set_pan_law(&self.app, &self.actor(), args).map_err(fail)
+    }
+
+    #[tool(description = "设置轨道发送列表（整体替换；空数组 = 清空）。支持 `mode: post|pre` 与 `mute`。")]
     fn set_sends(&self, Parameters(args): Parameters<SetSendsArgs>) -> Result<String, ErrorData> {
         tools::set_sends(&self.app, &self.actor(), args).map_err(fail)
     }
 
     #[tool(
-        description = "设置一条自动化车道（参数 `gain_db` / `pan` / `cc:<0..=127>`（MIDI 控制变化，值 0..127），或 `inst:<参数id>`（轨道乐器）/ `fx<i>:<参数id>`（效果链第 i 个，i 从 0 起）；整体替换该曲线，空 points = 删除）。"
+        description = "设置轨道子混音输出总线（编组/Bus 路由）；省略 `output` 恢复直通 Master 总输出，自动拦截环路。"
+    )]
+    fn set_track_output(
+        &self,
+        Parameters(args): Parameters<SetTrackOutputArgs>,
+    ) -> Result<String, ErrorData> {
+        tools::set_track_output(&self.app, &self.actor(), args).map_err(fail)
+    }
+
+    #[tool(
+        description = "设置一条自动化车道（参数 `gain_db` / `pan` / `cc:<0..=127>` 或 `cc:<0..=15>:<0..=127>` / `at:<0..=15>`，或 `inst:<参数id>` / `fx<i>:<参数id>`；整体替换该曲线，空 points = 删除）。"
     )]
     fn set_automation(
         &self,
@@ -7975,7 +9496,7 @@ impl DawMcpServer {
     }
 
     #[tool(
-        description = "对整个工程做一次母带处理（响度归一 + 真峰值限幅 + 立体声宽度），把结果写成 WAV 文件；返回处理前后的响度与真峰值，以及写入路径。"
+        description = "对整个工程做一次母带处理（响度归一 + 真峰值限幅 + 立体声宽度）：默认导出 WAV 到 `path`；传 `as_track=true` 则落到工程末尾一条新「母带」音频轨供 A/B 对比。"
     )]
     async fn master_project(
         &self,
@@ -8330,7 +9851,7 @@ impl DawMcpServer {
     }
 
     #[tool(
-        description = "**高风险**：下载并安装一个推理运行时（几十到几百 MB）。只有用户明确同意后才能调用。",
+        description = "**高风险**：下载并安装一个推理运行时（几十到几百 MB）。只有用户明确同意后才能调用，且必须传 `confirm=true`。",
         annotations(
             title = "下载并安装运行时（高风险）",
             destructive_hint = true,
@@ -8339,7 +9860,7 @@ impl DawMcpServer {
     )]
     async fn install_runtime(
         &self,
-        Parameters(args): Parameters<RuntimeIdArgs>,
+        Parameters(args): Parameters<InstallRuntimeArgs>,
     ) -> Result<String, ErrorData> {
         let app = self.app.clone();
         crate::tauri_api::async_runtime::spawn_blocking(move || tools::install_runtime(&app, args))
@@ -9174,6 +10695,9 @@ mod tests {
             "list_plugins",
             "rescan_plugins",
             "describe_plugin",
+            "format_plugin_param",
+            "list_factory_presets",
+            "load_factory_preset",
             "list_synth_presets",
             "find_instrument",
             "search_plugin_store",
@@ -9205,6 +10729,15 @@ mod tests {
             "set_effect_param",
             "set_effect_params",
             "move_effect",
+            "set_effect_enabled",
+            "set_effect_sidechain",
+            "add_master_effect",
+            "remove_master_effect",
+            "move_master_effect",
+            "set_master_effect_param",
+            "set_master_effect_params",
+            "set_master_effect_enabled",
+            "set_master_effect_sidechain",
             "add_clip",
             "remove_clip",
             "add_note",
@@ -9212,6 +10745,7 @@ mod tests {
             "replace_notes",
             "update_notes",
             "set_note_tag",
+            "set_note_tags",
             "remove_notes",
             "transpose_notes",
             "set_note_velocity",
@@ -9246,7 +10780,9 @@ mod tests {
             "set_mute",
             "set_solo",
             "set_master_gain",
+            "set_pan_law",
             "set_sends",
+            "set_track_output",
             "set_automation",
             "aidaw_help",
             "aidaw_call",
@@ -9678,6 +11214,8 @@ mod tests {
             "workflow",
             "film",
             "expression",
+            "extensions",
+            "clap-plugin-dev",
         ] {
             assert!(keys.contains(&expected), "缺少技能域「{expected}」");
         }
@@ -9758,6 +11296,7 @@ mod tests {
             clips: vec![],
             mixer: ai_daw_engine::model::MixerChannel::default(),
             sends: vec![],
+            output: None,
             automation: vec![],
             meta: None,
         }
@@ -9853,5 +11392,116 @@ mod tests {
         project.tracks.push(track);
         let err = tools::missing_track(&project, 9);
         assert!(err.contains("#1「主旋律」"), "{err}");
+    }
+
+    #[test]
+    fn overview_exposes_master_effects_sends_and_effect_flags() {
+        let mut project = Project::new("mix-demo");
+        let mut t1 = demo_track(1, "Lead");
+        t1.effects.push(PluginInstance {
+            plugin_id: "builtin.compressor".into(),
+            params: std::collections::BTreeMap::new(),
+            state: vec![],
+            enabled: false,
+            sidechain: Some(ai_daw_engine::model::SidechainSource { track: TrackId(2) }),
+        });
+        t1.sends.push(ai_daw_engine::model::Send {
+            target: TrackId(2),
+            gain_db: -6.0,
+            mode: ai_daw_engine::model::SendMode::Pre,
+            mute: true,
+        });
+        let t2 = demo_track(2, "Bus");
+        project.tracks.push(t1);
+        project.tracks.push(t2);
+        project.master_effects.push(PluginInstance {
+            plugin_id: "builtin.limiter".into(),
+            params: std::collections::BTreeMap::new(),
+            state: vec![],
+            enabled: true,
+            sidechain: None,
+        });
+
+        let v = tools::project_overview(&project, &[]);
+        assert_eq!(v["tracks"][0]["effects"][0]["enabled"], false);
+        assert_eq!(v["tracks"][0]["effects"][0]["sidechain"], 2);
+        assert_eq!(v["tracks"][0]["sends"][0]["target"], 2);
+        assert_eq!(v["tracks"][0]["sends"][0]["mode"], "pre");
+        assert_eq!(v["tracks"][0]["sends"][0]["mute"], true);
+        assert_eq!(v["master"]["effects"][0]["id"], "builtin.limiter");
+        assert_eq!(v["master"]["effects"][0]["enabled"], true);
+    }
+
+    #[test]
+    fn p0_arg_contracts_parse_and_enforce_guards() {
+        let send: SendArg =
+            serde_json::from_str(r#"{"target": 2, "gain_db": -3.0, "mode": "pre", "mute": true}"#)
+                .unwrap();
+        assert_eq!(send.mode.as_deref(), Some("pre"));
+        assert!(send.mute);
+
+        let master_track: MasterExportArgs =
+            serde_json::from_str(r#"{"as_track": true, "target_lufs": -12.0}"#).unwrap();
+        assert!(master_track.as_track);
+        assert!(master_track.path.is_none());
+
+        let meta_clear: TrackMetaArgs = serde_json::from_str(r#"{"track": 1, "clear": true}"#).unwrap();
+        assert!(meta_clear.clear);
+
+        let rt_unconfirmed: InstallRuntimeArgs =
+            serde_json::from_str(r#"{"id": "ort-cpu"}"#).unwrap();
+        assert!(!rt_unconfirmed.confirm);
+        let err = tools::install_runtime(&AppHandle::default(), rt_unconfirmed).unwrap_err();
+        assert!(err.contains("confirm=true"), "{err}");
+    }
+
+    #[test]
+    fn p2_export_stems_preserves_subgroup_sidechain_and_bypasses_master_fx() {
+        use ai_daw_engine::model::{PluginInstance, Project, Send, SendMode, SidechainSource};
+
+        let mut p = Project::new("stems");
+        p.master_effects.push(PluginInstance::new("builtin.limiter"));
+
+        let mut kick = demo_track(1, "Kick");
+        kick.output = Some(TrackId(2));
+        let drum_bus = demo_track(2, "DrumBus");
+        let mut bass = demo_track(3, "Bass");
+        bass.output = Some(TrackId(4));
+        let mut bass_bus = demo_track(4, "BassBus");
+        let mut comp = PluginInstance::new("builtin.compressor");
+        comp.sidechain = Some(SidechainSource { track: TrackId(2) });
+        bass_bus.effects.push(comp);
+        let mut vocal = demo_track(5, "Vocal");
+        vocal.sends.push(Send {
+            target: TrackId(6),
+            gain_db: -6.0,
+            mode: SendMode::Post,
+            mute: false,
+        });
+        let reverb = demo_track(6, "Reverb");
+        p.tracks = vec![kick, drum_bus, bass, bass_bus, vocal, reverb];
+
+        let (stem_bass, sc) = tools::prepare_stem_project(&p, TrackId(3), false);
+        assert!(stem_bass.master_effects.is_empty(), "master_effects cleared by default");
+        // Bass + BassBus active; Kick + DrumBus active as sidechain_only; Vocal & Reverb muted
+        assert!(!stem_bass.track(TrackId(3)).unwrap().mixer.mute);
+        assert!(!stem_bass.track(TrackId(4)).unwrap().mixer.mute);
+        assert!(!stem_bass.track(TrackId(1)).unwrap().mixer.mute);
+        assert!(!stem_bass.track(TrackId(2)).unwrap().mixer.mute);
+        assert!(stem_bass.track(TrackId(5)).unwrap().mixer.mute);
+        assert!(stem_bass.track(TrackId(6)).unwrap().mixer.mute);
+        assert_eq!(sc, vec![TrackId(1), TrackId(2)]);
+
+        let (stem_bass_master, _) = tools::prepare_stem_project(&p, TrackId(3), true);
+        assert_eq!(stem_bass_master.master_effects.len(), 1);
+
+        let w16 = commands::parse_wav_options(None, false).unwrap();
+        assert_eq!(w16.bit_depth, ai_daw_engine::wav::WavBitDepth::Int16);
+        let w24 = commands::parse_wav_options(Some("24"), true).unwrap();
+        assert_eq!(w24.bit_depth, ai_daw_engine::wav::WavBitDepth::Int24);
+        assert!(w24.dither);
+        let w32 = commands::parse_wav_options(Some("32f"), false).unwrap();
+        assert_eq!(w32.bit_depth, ai_daw_engine::wav::WavBitDepth::Float32);
+        assert!(commands::parse_wav_options(Some("8"), false).is_err());
     }
 }

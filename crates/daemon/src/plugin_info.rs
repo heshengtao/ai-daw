@@ -18,7 +18,8 @@
 use serde::Serialize;
 
 use ai_daw_engine::registry::{
-    BUILTIN_CHORUS, BUILTIN_DELAY, BUILTIN_DRIVE, BUILTIN_EQ, BUILTIN_REVERB, BUILTIN_SYNTH,
+    BUILTIN_CHORUS, BUILTIN_COMPRESSOR, BUILTIN_DELAY, BUILTIN_DRIVE, BUILTIN_EQ, BUILTIN_LIMITER,
+    BUILTIN_PARAMETRIC_EQ, BUILTIN_REVERB, BUILTIN_SYNTH,
 };
 use ai_daw_host_vst3::CatalogPlugin;
 use ai_daw_plugin_api::PluginKind;
@@ -409,6 +410,39 @@ const BUILTINS: &[Builtin] = &[
         pitch_range: None,
         mono: false,
         tags: &["eq", "tone", "均衡", "低频", "高频"],
+    },
+    Builtin {
+        id: BUILTIN_PARAMETRIC_EQ,
+        name: "参数均衡器",
+        kind: PluginKind::Effect,
+        category: "eq",
+        description: "内置 6 段 64-bit 参数均衡器（HPF 12dB/oct + Low Shelf + 2×Peak + High Shelf + LPF 12dB/oct + Output/Mix）：精细修泥、减共鸣、提亮与高低切。",
+        roles: &[],
+        pitch_range: None,
+        mono: false,
+        tags: &["eq", "parametric", "filter", "hpf", "lpf", "shelf", "均衡", "参数均衡", "高通", "低通"],
+    },
+    Builtin {
+        id: BUILTIN_COMPRESSOR,
+        name: "压缩器",
+        kind: PluginKind::Effect,
+        category: "dynamics",
+        description: "内置立体声联动 RMS/峰值压缩器（阈值 / 压缩比 / 起音 / 释放 / 软拐点 / 补偿增益 / 自动补偿 / 干湿 / 外部侧链）：稳住动态或让鼓触发贝斯/铺底闪避。",
+        roles: &[],
+        pitch_range: None,
+        mono: false,
+        tags: &["compressor", "comp", "dynamics", "sidechain", "压缩", "动态", "侧链"],
+    },
+    Builtin {
+        id: BUILTIN_LIMITER,
+        name: "限幅器",
+        kind: PluginKind::Effect,
+        category: "dynamics",
+        description: "内置 4x 真峰值前瞻限幅器（上限 / 释放 / 5ms 前瞻，自动参与宿主 PDC）：挂在主总线防止削波并稳步抬升响度。",
+        roles: &[],
+        pitch_range: None,
+        mono: false,
+        tags: &["limiter", "limit", "ceiling", "master", "限幅", "母带", "响度"],
     },
 ];
 
@@ -1231,10 +1265,10 @@ mod tests {
     #[test]
     fn builtin_catalog_is_complete_and_resolvable() {
         let entries = entries(&[]);
-        // 内置合成器 + 5 条老预设 + 18 件采样乐器 + 5 个内置效果器。
+        // 内置合成器 + 5 条老预设 + 18 件采样乐器 + 8 个内置效果器。
         assert_eq!(
             entries.len(),
-            29,
+            32,
             "{:?}",
             entries.iter().map(|e| &e.id).collect::<Vec<_>>()
         );

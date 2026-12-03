@@ -1119,6 +1119,7 @@ mod tests {
         let mut p = Project::new("rt");
         let mut track = Track {
             meta: None,
+            output: None,
             id: TrackId(1),
             name: "Lead".into(),
             instrument: Some(PluginInstance {

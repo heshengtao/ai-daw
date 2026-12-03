@@ -147,6 +147,7 @@ const exprVibrato = ref(0);
 const exprRate = ref(5.5);
 const exprDelay = ref(0);
 const exprFade = ref(0);
+const exprPoints = ref<PitchExpression["points"]>(undefined);
 
 watch(
   // 返回**字符串**（而不是数组）：watch 按引用比较，数组每次求值都是新对象，
@@ -162,6 +163,7 @@ watch(
     exprRate.value = expr?.vibrato_rate || 5.5;
     exprDelay.value = expr?.vibrato_delay ?? 0;
     exprFade.value = expr?.vibrato_fade ?? 0;
+    exprPoints.value = expr?.points?.length ? expr.points.map((p) => ({ ...p })) : undefined;
   },
   { immediate: true },
 );
@@ -175,6 +177,7 @@ function exprPayload(): PitchExpression {
     vibrato_rate: exprRate.value,
     vibrato_delay: exprDelay.value,
     vibrato_fade: exprFade.value,
+    ...(exprPoints.value?.length ? { points: exprPoints.value.map((p) => ({ ...p })) } : {}),
   };
 }
 
@@ -228,17 +231,39 @@ function applyPreset(preset: Preset): void {
       exprRate.value = 5.5;
       exprDelay.value = 0;
       exprFade.value = 0;
+      exprPoints.value = undefined;
       break;
   }
 }
 
 /** 与引擎 `PitchExpression::cents_at` 同语义，用来画预览曲线。 */
 function centsAt(expr: PitchExpression, t: number): number {
-  const bendTime = expr.bend_time ?? 0;
-  const from = expr.bend ?? 0;
-  const to = expr.bend_to ?? 0;
-  let cents =
-    bendTime <= 0 ? to : from + (to - from) * Math.max(0, Math.min(1, t / bendTime));
+  let cents: number;
+  const pts = expr.points;
+  if (pts && pts.length > 0) {
+    let idx = -1;
+    for (let i = pts.length - 1; i >= 0; i--) {
+      if (pts[i]!.beat <= t) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx < 0) {
+      cents = pts[0]!.cents;
+    } else if (idx + 1 >= pts.length) {
+      cents = pts[idx]!.cents;
+    } else {
+      const p0 = pts[idx]!;
+      const p1 = pts[idx + 1]!;
+      const span = p1.beat - p0.beat;
+      cents = span <= 1e-6 ? p1.cents : p0.cents + (p1.cents - p0.cents) * Math.max(0, Math.min(1, (t - p0.beat) / span));
+    }
+  } else {
+    const bendTime = expr.bend_time ?? 0;
+    const from = expr.bend ?? 0;
+    const to = expr.bend_to ?? 0;
+    cents = bendTime <= 0 ? to : from + (to - from) * Math.max(0, Math.min(1, t / bendTime));
+  }
   const vibrato = expr.vibrato ?? 0;
   if (vibrato !== 0) {
     const delay = Math.max(0, expr.vibrato_delay ?? 0);

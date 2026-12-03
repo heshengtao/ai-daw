@@ -278,6 +278,18 @@ fn handle(
             },
             Err(e) => err("SetPlaying", e),
         }),
+        HostCommand::SetTransportPosition { position } => {
+            with(plugin, |p| match p.set_transport_position(position) {
+                Ok(()) => HostResponse::Success {
+                    message: "transport positioned".to_string(),
+                },
+                Err(e) => err("SetTransportPosition", e),
+            })
+        }
+        HostCommand::TransportPosition => with(plugin, |p| match p.transport_position() {
+            Ok(position) => HostResponse::TransportPosition { position },
+            Err(e) => err("TransportPosition", e),
+        }),
         HostCommand::GetParameter { id } => with(plugin, |p| match p.get_parameter(id) {
             Ok(value) => HostResponse::ParameterValue { value },
             Err(e) => err("GetParameter", e),

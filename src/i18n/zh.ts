@@ -2206,6 +2206,8 @@ const zh: Record<string, string> = {
   "drive.note": "软削波失真 · 驱动 / 音色 / 混合",
   "eq.name": "均衡",
   "eq.note": "两段 EQ（低频 / 高频）· 中性位置不染色",
+  "parametricEq.name": "参数均衡器",
+  "parametricEq.note": "6 段 64 位参数均衡器（HPF + 低架 + 双峰 + 高架 + LPF）",
   "compressor.name": "压缩器",
   "compressor.note": "立体声联动压缩 · 0 延迟 · 可接侧链（让一条轨给人声让路）",
   "limiter.name": "限幅器",

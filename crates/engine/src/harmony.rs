@@ -955,6 +955,7 @@ mod tests {
             }],
             mixer: Default::default(),
             sends: vec![],
+            output: None,
             automation: vec![],
             meta: None,
         }

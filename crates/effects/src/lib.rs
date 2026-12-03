@@ -16,6 +16,7 @@ mod delay;
 mod drive;
 mod eq;
 mod limiter;
+mod parametric_eq;
 mod reverb;
 
 pub use chorus::Chorus;
@@ -24,6 +25,7 @@ pub use delay::Delay;
 pub use drive::Drive;
 pub use eq::Eq;
 pub use limiter::Limiter;
+pub use parametric_eq::ParametricEq;
 pub use reverb::Reverb;
 
 /// 内置延迟的插件 id。
@@ -36,6 +38,8 @@ pub const CHORUS_ID: &str = "builtin.chorus";
 pub const DRIVE_ID: &str = "builtin.drive";
 /// 内置两段 EQ 的插件 id。
 pub const EQ_ID: &str = "builtin.eq";
+/// 内置 6 段参数均衡器的插件 id。
+pub const PARAMETRIC_EQ_ID: &str = "builtin.parametric_eq";
 /// 内置压缩器的插件 id。
 pub const COMPRESSOR_ID: &str = "builtin.compressor";
 /// 内置限幅器的插件 id。

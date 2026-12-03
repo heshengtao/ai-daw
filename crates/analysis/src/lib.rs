@@ -13,8 +13,8 @@ use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 use serde::{Deserialize, Serialize};
 
-/// 分析用的 FFT 窗长（采样数）。
-pub const FFT_SIZE: usize = 2048;
+/// 分析用的 FFT 窗长（采样数，4096 点以分辨 10.8 Hz @ 44.1kHz 的超低频细节）。
+pub const FFT_SIZE: usize = 4096;
 /// 单边幅度谱的 bin 数（`0 ..= FFT_SIZE/2`）。
 pub const SPECTRUM_BINS: usize = FFT_SIZE / 2 + 1;
 
@@ -62,6 +62,40 @@ pub struct Spectrum {
     pub magnitudes_db: Vec<f64>,
 }
 
+/// 立体声相容性与声场分析（商业混音核查用）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct StereoReport {
+    /// 全频相关度（`-1.0` = 全反相，`.0` = 垂直/宽，`+1.0` = 单声道/完全同相）。
+    pub correlation: f64,
+    /// 150 Hz 以下低频相关度（检查底鼓/贝斯单声道合流安全性）。
+    pub low_end_correlation: f64,
+    /// 左右平衡度（dB，正值偏右、负值偏左、0 = 居中）。
+    pub balance_db: f64,
+    /// Mid/Side 比例（dB，`20*log10(Side/Mid)`：-120 = 纯单声道，0 = 等宽）。
+    pub mid_side_ratio_db: f64,
+    /// 单声道下混电平损失（dB，反相抵消时为显著负值；0 = 无抵消）。
+    pub mono_loss_db: f64,
+}
+
+/// 商业混音七频段能量摘要（相对满幅正弦，dB）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct BandEnergies {
+    /// 20–60 Hz：超低音。
+    pub sub_db: f64,
+    /// 60–200 Hz：低频底鼓 / 贝斯基频。
+    pub low_db: f64,
+    /// 200–500 Hz：中低频 / 浑浊区。
+    pub low_mid_db: f64,
+    /// 500–2000 Hz：中频主体。
+    pub mid_db: f64,
+    /// 2000–6000 Hz：中高频临场度。
+    pub high_mid_db: f64,
+    /// 6000–12000 Hz：高频清晰度 / 齿音区。
+    pub high_db: f64,
+    /// 12000–20000 Hz：空气感。
+    pub air_db: f64,
+}
+
 /// 一次分析的完整结果。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
@@ -71,6 +105,18 @@ pub struct Report {
     pub rms_dbfs: f64,
     /// 平均幅度谱。
     pub spectrum: Spectrum,
+    /// 立体声相容性指标。
+    #[serde(default)]
+    pub stereo: StereoReport,
+    /// 七频段能量摘要（Hz 划分按商业混音习惯）。
+    #[serde(default)]
+    pub bands: BandEnergies,
+    /// 波峰因数（`sample_peak_dbfs - rms_dbfs`，dB）。
+    #[serde(default)]
+    pub crest_factor_db: f64,
+    /// 峰值响度比（PLR：`true_peak_dbtp - integrated_lufs`，dB）。
+    #[serde(default)]
+    pub plr_db: f64,
 }
 
 /// 分段能量（相对满幅正弦，dB）。
@@ -236,12 +282,181 @@ pub fn analyze(
 
     let frames = interleaved.len() / channels;
     let rate = sample_rate.round() as u32;
+    let loud = loudness(interleaved, channels, rate, frames)?;
+    let rms = rms_dbfs(interleaved);
+    let spec = spectrum(&mono(interleaved, channels, frames), sample_rate);
+    let stereo = analyze_stereo(interleaved, channels, frames, sample_rate);
+    let bands = summarize_bands(&spec);
+    let crest_factor_db = if loud.sample_peak_dbfs.is_finite() && rms.is_finite() {
+        (loud.sample_peak_dbfs - rms).max(0.0)
+    } else {
+        0.0
+    };
+    let plr_db = if loud.true_peak_dbtp.is_finite() && loud.integrated_lufs.is_finite() {
+        loud.true_peak_dbtp - loud.integrated_lufs
+    } else {
+        0.0
+    };
 
     Ok(Report {
-        loudness: loudness(interleaved, channels, rate, frames)?,
-        rms_dbfs: rms_dbfs(interleaved),
-        spectrum: spectrum(&mono(interleaved, channels, frames), sample_rate),
+        loudness: loud,
+        rms_dbfs: rms,
+        spectrum: spec,
+        stereo,
+        bands,
+        crest_factor_db,
+        plr_db,
     })
+}
+
+/// 统计 7 个商业混音频段的能量（dB，静音为 -120）。
+fn summarize_bands(spec: &Spectrum) -> BandEnergies {
+    let sum_band = |lo: f64, hi: f64| -> f64 {
+        let mut energy = 0.0f64;
+        for (k, &db) in spec.magnitudes_db.iter().enumerate() {
+            let f = k as f64 * spec.bin_hz;
+            if f >= lo && f < hi && db.is_finite() {
+                energy += 10f64.powf(db / 10.0);
+            }
+        }
+        if energy > 0.0 {
+            (10.0 * energy.log10()).max(-120.0)
+        } else {
+            -120.0
+        }
+    };
+    BandEnergies {
+        sub_db: sum_band(20.0, 60.0),
+        low_db: sum_band(60.0, 200.0),
+        low_mid_db: sum_band(200.0, 500.0),
+        mid_db: sum_band(500.0, 2_000.0),
+        high_mid_db: sum_band(2_000.0, 6_000.0),
+        high_db: sum_band(6_000.0, 12_000.0),
+        air_db: sum_band(12_000.0, 20_000.0),
+    }
+}
+
+/// 计算立体声相关度、低频相关度、左右平衡、M/S 比例与单声道合流损失。
+fn analyze_stereo(interleaved: &[f32], channels: usize, frames: usize, sample_rate: f64) -> StereoReport {
+    if frames == 0 {
+        return StereoReport::default();
+    }
+    if channels == 1 {
+        let has_signal = interleaved.iter().any(|&s| s.abs() > 1e-12);
+        return if has_signal {
+            StereoReport {
+                correlation: 1.0,
+                low_end_correlation: 1.0,
+                balance_db: 0.0,
+                mid_side_ratio_db: -120.0,
+                mono_loss_db: 0.0,
+            }
+        } else {
+            StereoReport::default()
+        };
+    }
+
+    // 2 阶 Butterworth 150 Hz 低通（TDF-II），专门计算低频相关度。
+    let cutoff = 150.0f64.min(sample_rate * 0.45).max(10.0);
+    let w0 = std::f64::consts::TAU * cutoff / sample_rate;
+    let (sin_w0, cos_w0) = w0.sin_cos();
+    let alpha = sin_w0 / std::f64::consts::SQRT_2;
+    let inv_a0 = 1.0 / (1.0 + alpha);
+    let b0 = ((1.0 - cos_w0) * 0.5) * inv_a0;
+    let b1 = (1.0 - cos_w0) * inv_a0;
+    let b2 = b0;
+    let a1 = (-2.0 * cos_w0) * inv_a0;
+    let a2 = (1.0 - alpha) * inv_a0;
+    let mut z1 = [0.0f64; 2];
+    let mut z2 = [0.0f64; 2];
+
+    let mut sum_ll = 0.0f64;
+    let mut sum_rr = 0.0f64;
+    let mut sum_lr = 0.0f64;
+    let mut sum_mm = 0.0f64;
+    let mut sum_ss = 0.0f64;
+    let mut lp_ll = 0.0f64;
+    let mut lp_rr = 0.0f64;
+    let mut lp_lr = 0.0f64;
+
+    for f in 0..frames {
+        let base = f * channels;
+        let l = f64::from(interleaved[base]);
+        let r = f64::from(interleaved[base + 1]);
+        sum_ll += l * l;
+        sum_rr += r * r;
+        sum_lr += l * r;
+        let m = 0.5 * (l + r);
+        let s = 0.5 * (l - r);
+        sum_mm += m * m;
+        sum_ss += s * s;
+
+        let yl = b0 * l + z1[0];
+        z1[0] = b1 * l - a1 * yl + z2[0];
+        z2[0] = b2 * l - a2 * yl;
+
+        let yr = b0 * r + z1[1];
+        z1[1] = b1 * r - a1 * yr + z2[1];
+        z2[1] = b2 * r - a2 * yr;
+
+        lp_ll += yl * yl;
+        lp_rr += yr * yr;
+        lp_lr += yl * yr;
+    }
+
+    if sum_ll <= 1e-24 && sum_rr <= 1e-24 {
+        return StereoReport::default();
+    }
+    let denom = (sum_ll * sum_rr).sqrt();
+    let correlation = if denom > 1e-24 {
+        (sum_lr / denom).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let lp_denom = (lp_ll * lp_rr).sqrt();
+    let low_end_correlation = if lp_denom > 1e-18 {
+        (lp_lr / lp_denom).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let rms_l = (sum_ll / frames as f64).sqrt();
+    let rms_r = (sum_rr / frames as f64).sqrt();
+    let balance_db = if rms_l <= 1e-12 && rms_r <= 1e-12 {
+        0.0
+    } else if rms_l <= 1e-12 {
+        60.0
+    } else if rms_r <= 1e-12 {
+        -60.0
+    } else {
+        (20.0 * (rms_r / rms_l).log10()).clamp(-60.0, 60.0)
+    };
+    let rms_m = (sum_mm / frames as f64).sqrt();
+    let rms_s = (sum_ss / frames as f64).sqrt();
+    let mid_side_ratio_db = if rms_s <= 1e-12 && rms_m <= 1e-12 {
+        0.0
+    } else if rms_s <= 1e-12 {
+        -120.0
+    } else if rms_m <= 1e-12 {
+        60.0
+    } else {
+        (20.0 * (rms_s / rms_m).log10()).clamp(-120.0, 60.0)
+    };
+    let avg_lr_rms = (0.5 * (sum_ll + sum_rr) / frames as f64).sqrt();
+    let mono_loss_db = if avg_lr_rms <= 1e-12 {
+        0.0
+    } else if rms_m <= 1e-12 {
+        -120.0
+    } else {
+        (20.0 * (rms_m / avg_lr_rms).log10()).clamp(-120.0, 6.0)
+    };
+
+    StereoReport {
+        correlation,
+        low_end_correlation,
+        balance_db,
+        mid_side_ratio_db,
+        mono_loss_db,
+    }
 }
 
 /// 全曲 RMS（dBFS）。
@@ -461,7 +676,7 @@ mod tests {
 
     #[test]
     fn timbre_of_a_sine_is_tonal_and_centered_at_the_fundamental() {
-        let freq = 43.0 * 48_000.0 / FFT_SIZE as f64;
+        let freq = 86.0 * 48_000.0 / FFT_SIZE as f64;
         let samples = sine(freq, 1.0, 0.5, 48_000.0);
         let t = timbre(&samples, 2, 48_000.0).unwrap();
         assert!((t.spectral_centroid_hz - freq).abs() < 10.0, "centroid={}", t.spectral_centroid_hz);
@@ -503,5 +718,47 @@ mod tests {
             analyze(&[0.0f32; 4], 2, 0.0),
             Err(AnalysisError::BadFormat(_))
         ));
+    }
+
+    #[test]
+    fn stereo_compatibility_bands_and_dynamics_report() {
+        assert_eq!(FFT_SIZE, 4096);
+        assert_eq!(SPECTRUM_BINS, 2049);
+
+        // 1) Centered mono-compatible 100 Hz sine -> correlation +1, low_end +1, mid_side -120, low band dominant
+        let low = sine(100.0, 1.0, 0.5, 48_000.0);
+        let rep_low = analyze(&low, 2, 48_000.0).unwrap();
+        assert!((rep_low.stereo.correlation - 1.0).abs() < 1e-5);
+        assert!((rep_low.stereo.low_end_correlation - 1.0).abs() < 1e-4);
+        assert!(rep_low.stereo.balance_db.abs() < 1e-6);
+        assert!(rep_low.stereo.mid_side_ratio_db <= -119.0);
+        assert!(rep_low.stereo.mono_loss_db.abs() < 1e-5);
+        assert!(rep_low.bands.low_db > -2.0, "low_db={}", rep_low.bands.low_db);
+        assert!(rep_low.bands.high_db < -40.0);
+        // Full-scale sine has crest factor ~3.01 dB
+        assert!((rep_low.crest_factor_db - 3.01).abs() < 0.2, "crest={}", rep_low.crest_factor_db);
+        assert!(rep_low.plr_db.is_finite());
+
+        // 2) Anti-phase stereo 1 kHz sine (L = s, R = -s) -> correlation -1, mono_loss strongly negative
+        let frames = 24_000;
+        let mut anti = Vec::with_capacity(frames * 2);
+        for f in 0..frames {
+            let s = (std::f64::consts::TAU * 1000.0 * f as f64 / 48_000.0).sin() as f32;
+            anti.push(s);
+            anti.push(-s);
+        }
+        let rep_anti = analyze(&anti, 2, 48_000.0).unwrap();
+        assert!((rep_anti.stereo.correlation + 1.0).abs() < 1e-5);
+        assert!(rep_anti.stereo.mono_loss_db < -60.0);
+
+        // 3) Hard-panned right 1 kHz sine -> balance_db strongly positive
+        let mut right_only = Vec::with_capacity(frames * 2);
+        for f in 0..frames {
+            let s = (std::f64::consts::TAU * 1000.0 * f as f64 / 48_000.0).sin() as f32;
+            right_only.push(0.0);
+            right_only.push(s);
+        }
+        let rep_right = analyze(&right_only, 2, 48_000.0).unwrap();
+        assert!(rep_right.stereo.balance_db > 50.0);
     }
 }

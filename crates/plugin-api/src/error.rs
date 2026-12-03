@@ -7,4 +7,6 @@ pub enum PluginError {
     StateTooShort { expected: usize, got: usize },
     #[error("invalid plugin state: {0}")]
     InvalidState(String),
+    #[error("plugin operation failed: {0}")]
+    OperationFailed(String),
 }

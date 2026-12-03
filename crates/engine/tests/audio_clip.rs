@@ -69,6 +69,7 @@ fn project_with_audio(path: &str, start_beats: f64, length_beats: f64) -> Projec
     p.transport.tempo = 120.0;
     p.tracks.push(Track {
         meta: None,
+        output: None,
         id: TrackId(1),
         name: "Audio".into(),
         instrument: None,
@@ -275,6 +276,7 @@ fn muting_or_soloing_mid_playback_keeps_audio_clips_on_the_timeline() {
     // 第二条空轨：只用来「独奏别的轨」，把第 1 轨压成不可听。
     project.tracks.push(Track {
         meta: None,
+        output: None,
         id: TrackId(2),
         name: "Empty".into(),
         instrument: None,

@@ -4,13 +4,15 @@
 //! 并丢弃 `setBusArrangements` 的失败，且没有实现 `IComponentHandler`——实测没有音频输入总线的
 //! 音源（如 KR-106）会静音。`vst3-host` 能正确托管这类音源（实测峰值 1.21 vs 0）。
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use ai_daw_plugin_api::{
-    cents_to_note_expression, cents_to_pitch_bend, IoLayout, MidiEvent as HostEvent,
+    cents_to_pitch_bend, cents_to_vst3_tuning, FactoryPreset, IoLayout, MidiEvent as HostEvent,
     NoteExpressionKind, NoteExpressionSupport, ParamId, ParamInfo, Plugin, PluginCapabilities,
     PluginDescriptor, PluginError, PluginKind, ProcessContext, TimedMidiEvent,
 };
+use vst3_host::audio::{BusAudioBuffers, BusDirection, MediaType};
 use vst3_host::midi::{MidiChannel, MidiEvent as Vst3Midi, NoteExpressionType};
 use vst3_host::plugin::PluginInfo;
 use vst3_host::{AudioBuffers, NoteId};
@@ -35,6 +37,14 @@ pub struct Vst3EditorHandle {
     inner: Arc<Mutex<vst3_host::Plugin>>,
     /// 创建这个实例的模块（据此把销毁派发回那条线程）；拿不到就是 `None`（就地释放）。
     module: Option<std::path::PathBuf>,
+    params: Arc<Vec<ParamMeta>>,
+    presets: Arc<Vec<(FactoryPreset, Vst3PresetTarget)>>,
+}
+
+#[derive(Clone, Copy)]
+struct Vst3PresetTarget {
+    unit_id: i32,
+    program_index: i32,
 }
 
 impl std::ops::Deref for Vst3EditorHandle {
@@ -46,17 +56,62 @@ impl std::ops::Deref for Vst3EditorHandle {
 
 impl Vst3EditorHandle {
     /// 接管一个刚加载好的实例。
-    pub fn new(plugin: vst3_host::Plugin) -> Self {
+    fn with_meta(
+        plugin: vst3_host::Plugin,
+        params: Arc<Vec<ParamMeta>>,
+        presets: Arc<Vec<(FactoryPreset, Vst3PresetTarget)>>,
+    ) -> Self {
         let module = Some(plugin.info().path.clone());
         Self {
             inner: Arc::new(Mutex::new(plugin)),
             module,
+            params,
+            presets,
         }
     }
 
     /// 裸共享指针：`vst3_host::PluginWindow` 只认这个类型。
     pub fn shared(&self) -> Arc<Mutex<vst3_host::Plugin>> {
         Arc::clone(&self.inner)
+    }
+
+    /// 格式化参数显示值（委托插件控制器）。
+    pub fn format_param(&self, id: &ParamId, value: f32) -> Option<String> {
+        let meta = self.params.iter().find(|p| &p.id == id)?;
+        let plugin = crate::editor::lock_vst3(self, std::time::Duration::from_millis(200))?;
+        plugin.format_parameter(meta.rack_id, f64::from(value)).ok()
+    }
+
+    /// 枚举插件自报的出厂预设。
+    pub fn factory_presets(&self) -> Vec<FactoryPreset> {
+        self.presets.iter().map(|(p, _)| p.clone()).collect()
+    }
+
+    /// 加载出厂预设（通过 IUnitInfo Program Change）。
+    pub fn load_factory_preset(&self, index: usize) -> Result<(), crate::error::HostError> {
+        let (_, target) = self.presets.get(index).ok_or_else(|| {
+            crate::error::HostError::Editor(format!("预设序号 {index} 超出范围"))
+        })?;
+        let mut plugin = crate::editor::lock_vst3(self, std::time::Duration::from_millis(800))
+            .ok_or_else(|| crate::error::HostError::Editor("VST3 实例正忙，无法加载预设".into()))?;
+        plugin
+            .select_program(target.unit_id, target.program_index)
+            .map_err(|e| crate::error::HostError::Editor(e.to_string()))
+    }
+
+    /// 读取所有参数当前值。
+    pub fn read_params(&self) -> BTreeMap<String, f32> {
+        let Some(plugin) = crate::editor::lock_vst3(self, std::time::Duration::from_millis(500))
+        else {
+            return BTreeMap::new();
+        };
+        let mut out = BTreeMap::new();
+        for meta in self.params.iter() {
+            if let Ok(v) = plugin.get_parameter(meta.rack_id) {
+                out.insert(meta.id.0.clone(), v as f32);
+            }
+        }
+        out
     }
 }
 
@@ -86,6 +141,9 @@ struct ParamMeta {
     /// （CLAP 那边一直报的是真实默认值，所以只有 VST3 出事）。
     default: f32,
     automatable: bool,
+    unit: Option<String>,
+    step_count: Option<u32>,
+    is_bypass: bool,
 }
 
 /// 一个被托管的 VST3 实例。
@@ -96,11 +154,15 @@ pub struct Vst3HostedPlugin {
     kind: PluginKind,
     io: IoLayout,
     capabilities: PluginCapabilities,
-    params: Vec<ParamMeta>,
+    params: Arc<Vec<ParamMeta>>,
+    presets: Arc<Vec<(FactoryPreset, Vst3PresetTarget)>>,
     sample_rate: f64,
     block_size: usize,
     started: bool,
     buffers: AudioBuffers,
+    /// 支持第二音频输入总线（侧链）时的多总线缓冲与通道数（0 = 无侧链）。
+    bus_buffers: Option<BusAudioBuffers>,
+    sidechain_ch: u8,
     pending_param_changes: Vec<(ParamId, f32)>,
     /// 处理音频失败只记一次日志：隔离模式下插件崩了会**每块**都返回错误，不能刷屏。
     process_error_logged: bool,
@@ -110,6 +172,13 @@ pub struct Vst3HostedPlugin {
     note_ids: Vec<(u8, u8, NoteId)>,
     /// 通道弯音范围（半音）。
     pitch_bend_range: f32,
+    /// 插件处理延迟（采样数，来自 `IPlugin::latency_samples`，在构造/重配时更新）。
+    latency: usize,
+    /// 传输状态缓存：避免进程隔离下每块重复 IPC。
+    last_tempo: Option<f64>,
+    last_time_sig: Option<(u8, u8)>,
+    last_playing: Option<bool>,
+    expected_next_sample: Option<i64>,
 }
 
 impl Vst3HostedPlugin {
@@ -150,18 +219,43 @@ impl Vst3HostedPlugin {
             note_expression,
         };
 
-        let params = plugin
-            .get_parameters()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| ParamMeta {
-                rack_id: p.id,
-                id: ParamId(p.id.to_string()),
-                name: p.name,
-                default: p.default as f32,
-                automatable: p.can_automate,
-            })
-            .collect();
+        let params: Arc<Vec<ParamMeta>> = Arc::new(
+            plugin
+                .get_parameters()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| ParamMeta {
+                    rack_id: p.id,
+                    id: ParamId(p.id.to_string()),
+                    name: p.name,
+                    default: p.default as f32,
+                    automatable: p.can_automate,
+                    unit: (!p.unit.is_empty()).then_some(p.unit),
+                    step_count: (p.step_count > 0).then_some(p.step_count as u32),
+                    is_bypass: p.is_bypass,
+                })
+                .collect(),
+        );
+        let mut preset_entries = Vec::new();
+        for unit in plugin.get_units().unwrap_or_default() {
+            for (prog_idx, prog_name) in unit.programs.into_iter().enumerate() {
+                let index = preset_entries.len();
+                preset_entries.push((
+                    FactoryPreset {
+                        index,
+                        unit_id: unit.id,
+                        name: prog_name,
+                        location: None,
+                        load_key: None,
+                    },
+                    Vst3PresetTarget {
+                        unit_id: unit.id,
+                        program_index: prog_idx as i32,
+                    },
+                ));
+            }
+        }
+        let presets = Arc::new(preset_entries);
 
         // 实例是按 `vst3-host` 的默认配置（44100 Hz）加载的，**不是**我们想要的采样率。
         // 这里记下插件**真实**的配置：`prepare` 靠它判断要不要 `reconfigure`。
@@ -169,23 +263,45 @@ impl Vst3HostedPlugin {
         // 插件就永远按 44100 走。
         let loaded_rate = plugin.sample_rate();
         let loaded_block = plugin.block_size();
+        let latency = plugin.latency_samples() as usize;
+        let sidechain_ch = if kind == PluginKind::Effect {
+            plugin
+                .bus_arrangements()
+                .ok()
+                .and_then(|arr| arr.inputs.get(1).map(|sp| sp.channel_count().min(2) as u8))
+                .unwrap_or(0)
+        } else {
+            0
+        };
 
         Vst3HostedPlugin {
-            inner: Vst3EditorHandle::new(plugin),
+            inner: Vst3EditorHandle::with_meta(
+                plugin,
+                Arc::clone(&params),
+                Arc::clone(&presets),
+            ),
             id,
             name: info.name,
             kind,
             io,
             capabilities,
             params,
+            presets,
             sample_rate: loaded_rate,
             block_size: loaded_block,
             started: false,
             buffers: AudioBuffers::new(inputs, ENGINE_CHANNELS, loaded_block, loaded_rate),
+            bus_buffers: None,
+            sidechain_ch,
             pending_param_changes: Vec::new(),
             process_error_logged: false,
             note_ids: Vec::with_capacity(MAX_PENDING_NOTE_IDS),
             pitch_bend_range: 2.0,
+            latency,
+            last_tempo: None,
+            last_time_sig: None,
+            last_playing: None,
+            expected_next_sample: None,
         }
     }
 
@@ -226,14 +342,42 @@ impl Plugin for Vst3HostedPlugin {
         self.params
             .iter()
             .map(|p| ParamInfo {
-                id: p.id.clone(),
-                name: p.name.clone(),
-                min: 0.0,
-                max: 1.0,
-                default: p.default,
-                automatable: p.automatable,
+                unit: p.unit.clone(),
+                step_count: p.step_count,
+                is_bypass: p.is_bypass,
+                ..ParamInfo::basic(
+                    p.id.clone(),
+                    p.name.clone(),
+                    0.0,
+                    1.0,
+                    p.default,
+                    p.automatable,
+                )
             })
             .collect()
+    }
+
+    fn format_param(&self, id: &ParamId, value: f32) -> Option<String> {
+        let meta = self.params.iter().find(|p| &p.id == id)?;
+        let plugin = self.inner.lock().ok()?;
+        plugin.format_parameter(meta.rack_id, f64::from(value)).ok()
+    }
+
+    fn factory_presets(&self) -> Vec<FactoryPreset> {
+        self.presets.iter().map(|(p, _)| p.clone()).collect()
+    }
+
+    fn load_factory_preset(&mut self, index: usize) -> Result<(), PluginError> {
+        let (_, target) = self.presets.get(index).ok_or_else(|| {
+            PluginError::OperationFailed(format!("预设序号 {index} 超出范围"))
+        })?;
+        let mut plugin = self
+            .inner
+            .lock()
+            .map_err(|_| PluginError::InvalidState("插件实例锁中毒".into()))?;
+        plugin
+            .select_program(target.unit_id, target.program_index)
+            .map_err(|e| PluginError::OperationFailed(e.to_string()))
     }
 
     fn get_param(&self, id: &ParamId) -> Option<f32> {
@@ -279,6 +423,18 @@ impl Plugin for Vst3HostedPlugin {
                         eprintln!("VST3 重配采样率失败（{}）：{err}", self.id);
                     }
                 }
+                if self.sidechain_ch > 0 {
+                    if was_started && !reconfigure {
+                        let _ = plugin.stop_processing();
+                    }
+                    if plugin
+                        .set_bus_active(MediaType::Audio, BusDirection::Input, 1, true)
+                        .is_ok()
+                    {
+                        self.bus_buffers = plugin.create_bus_audio_buffers(block_size).ok();
+                    }
+                }
+                self.latency = plugin.latency_samples() as usize;
                 plugin.start_processing().is_ok()
             }
             Err(_) => false,
@@ -287,7 +443,7 @@ impl Plugin for Vst3HostedPlugin {
 
     fn set_pitch_bend_range(&mut self, semitones: f32) {
         self.pitch_bend_range = if semitones.is_finite() && semitones > 0.0 {
-            semitones.clamp(0.01, 24.0)
+            semitones.clamp(0.01, 48.0)
         } else {
             2.0
         };
@@ -310,11 +466,62 @@ impl Plugin for Vst3HostedPlugin {
         let _ = plugin.midi_panic();
     }
 
+    fn sidechain_channels(&self) -> u8 {
+        self.sidechain_ch
+    }
+
     fn process(
         &mut self,
-        _ctx: &ProcessContext,
+        ctx: &ProcessContext,
         audio: &mut [&mut [f32]],
         events: &[TimedMidiEvent],
+    ) {
+        self.process_internal(ctx, audio, events, None);
+    }
+
+    fn process_with_sidechain(
+        &mut self,
+        ctx: &ProcessContext,
+        audio: &mut [&mut [f32]],
+        events: &[TimedMidiEvent],
+        key: Option<&[&[f32]]>,
+    ) {
+        self.process_internal(ctx, audio, events, key);
+    }
+
+    fn save_state(&self) -> Vec<u8> {
+        match self.inner.lock() {
+            Ok(plugin) => plugin.save_state().unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> Result<(), PluginError> {
+        let mut plugin = self
+            .inner
+            .lock()
+            .map_err(|_| PluginError::InvalidState("插件实例锁中毒".into()))?;
+        plugin
+            .load_state(state)
+            .map_err(|e| PluginError::InvalidState(e.to_string()))
+    }
+
+    fn take_param_changes(&mut self) -> Vec<(ParamId, f32)> {
+        std::mem::take(&mut self.pending_param_changes)
+    }
+
+    fn latency_samples(&self) -> usize {
+        self.latency
+    }
+}
+
+impl Vst3HostedPlugin {
+    fn process_internal(
+        &mut self,
+        ctx: &ProcessContext,
+        audio: &mut [&mut [f32]],
+        events: &[TimedMidiEvent],
+        key: Option<&[&[f32]]>,
     ) {
         let frames = audio.first().map_or(0, |c| c.len());
         if !self.started || frames == 0 || audio.len() < ENGINE_CHANNELS {
@@ -324,6 +531,33 @@ impl Plugin for Vst3HostedPlugin {
         // 界面线程可能正持有实例（开原生窗口、查询尺寸）：这一块先静音，下一块继续。
         let Ok(mut plugin) = self.inner.try_lock() else {
             return;
+        };
+
+        // 同步宿主传输与速度（仅在变化或位置跳变时下发，避免隔离模式每块同步 IPC 开销）。
+        if self.last_tempo.is_none_or(|t| (t - ctx.tempo).abs() > 1e-6) {
+            let _ = plugin.set_tempo(ctx.tempo);
+            self.last_tempo = Some(ctx.tempo);
+        }
+        let sig = (ctx.time_sig_num.max(1), ctx.time_sig_den.max(1));
+        if self.last_time_sig != Some(sig) {
+            let _ = plugin.set_time_signature(i32::from(sig.0), i32::from(sig.1));
+            self.last_time_sig = Some(sig);
+        }
+        if self.last_playing != Some(ctx.playing) {
+            let _ = plugin.set_playing(ctx.playing);
+            self.last_playing = Some(ctx.playing);
+        }
+        let need_pos = self.expected_next_sample != Some(ctx.sample_position);
+        if need_pos {
+            let _ = plugin.set_transport_position(vst3_host::TransportPosition {
+                samples: ctx.sample_position,
+                quarter_notes: ctx.ppq_position,
+            });
+        }
+        self.expected_next_sample = if ctx.playing {
+            Some(ctx.sample_position.saturating_add(frames as i64))
+        } else {
+            Some(ctx.sample_position)
         };
 
         // 先把本块事件排进队列（`send_midi_event_at` 作用于「下一个处理块」）。
@@ -405,7 +639,7 @@ impl Plugin for Vst3HostedPlugin {
                             .rev()
                             .find(|(c, n, _)| *c == ch && *n == note)
                         {
-                            let value = cents_to_note_expression(cents, self.pitch_bend_range);
+                            let value = cents_to_vst3_tuning(cents);
                             let _ = plugin.send_note_expression_at(
                                 *id,
                                 NoteExpressionType::Tuning,
@@ -499,45 +733,94 @@ impl Plugin for Vst3HostedPlugin {
             }
         }
 
-        // 效果器：把上游信号拷进输入平面。
+        // 效果器：走带侧链多总线路径（若有第 2 音频输入总线），否则走单总线路径。
         let inputs = self.io.inputs as usize;
-        for i in 0..inputs.min(self.buffers.inputs.len()) {
-            let n = frames.min(self.buffers.inputs[i].len());
-            self.buffers.inputs[i][..n].copy_from_slice(&audio[i][..n]);
-        }
+        if let Some(bus_bufs) = self.bus_buffers.as_mut().filter(|b| !b.inputs.is_empty() && !b.outputs.is_empty()) {
+            bus_bufs.block_size = frames;
+            for bus in bus_bufs.inputs.iter_mut().chain(&mut bus_bufs.outputs) {
+                for ch in bus.channels.iter_mut() {
+                    if ch.len() != frames {
+                        ch.resize(frames, 0.0);
+                    }
+                    ch.fill(0.0);
+                }
+            }
+            // Bus 0 = 主输入
+            let main_in = &mut bus_bufs.inputs[0].channels;
+            for i in 0..inputs.min(main_in.len()) {
+                main_in[i][..frames].copy_from_slice(&audio[i][..frames]);
+            }
+            // Bus 1 = 侧链输入
+            if let Some(sc_bus) = bus_bufs.inputs.get_mut(1) {
+                if let Some(key) = key {
+                    let key_ch = key.len();
+                    for (ci, ch) in sc_bus.channels.iter_mut().enumerate() {
+                        if let Some(src) = key.get(ci).or_else(|| (key_ch == 1).then(|| &key[0])) {
+                            let n = frames.min(src.len());
+                            ch[..n].copy_from_slice(&src[..n]);
+                        }
+                    }
+                }
+            }
+            if let Err(err) = plugin.process_bus_audio(bus_bufs) {
+                if !self.process_error_logged {
+                    self.process_error_logged = true;
+                    eprintln!(
+                        "VST3 插件「{}」多总线处理失败，该轨道后续输出静音：{err}",
+                        self.id
+                    );
+                }
+                for ch in audio.iter_mut() {
+                    ch[..frames].fill(0.0);
+                }
+                return;
+            }
+            let main_out = &bus_bufs.outputs[0].channels;
+            for i in 0..ENGINE_CHANNELS {
+                if let Some(src) = main_out.get(i) {
+                    let n = frames.min(src.len());
+                    audio[i][..n].copy_from_slice(&src[..n]);
+                }
+            }
+        } else {
+            for i in 0..inputs.min(self.buffers.inputs.len()) {
+                let n = frames.min(self.buffers.inputs[i].len());
+                self.buffers.inputs[i][..n].copy_from_slice(&audio[i][..n]);
+            }
 
-        // 块大小可能小于 prepare 时的上界——按本块帧数直接处理。
-        if self.buffers.block_size != frames || self.buffers.outputs[0].len() != frames {
-            self.buffers.block_size = frames;
-            for ch in self.buffers.inputs.iter_mut() {
-                ch.resize(frames, 0.0);
+            // 块大小可能小于 prepare 时的上界——按本块帧数直接处理。
+            if self.buffers.block_size != frames || self.buffers.outputs[0].len() != frames {
+                self.buffers.block_size = frames;
+                for ch in self.buffers.inputs.iter_mut() {
+                    ch.resize(frames, 0.0);
+                }
+                for ch in self.buffers.outputs.iter_mut() {
+                    ch.resize(frames, 0.0);
+                }
             }
             for ch in self.buffers.outputs.iter_mut() {
-                ch.resize(frames, 0.0);
+                ch.fill(0.0);
             }
-        }
-        for ch in self.buffers.outputs.iter_mut() {
-            ch.fill(0.0);
-        }
 
-        if let Err(err) = plugin.process_audio(&mut self.buffers) {
-            // 隔离模式下这是插件子进程崩溃后的固定结果；记一次就够，别每个块刷一行。
-            if !self.process_error_logged {
-                self.process_error_logged = true;
-                eprintln!(
-                    "VST3 插件「{}」处理音频失败，该轨道后续输出静音：{err}",
-                    self.id
-                );
+            if let Err(err) = plugin.process_audio(&mut self.buffers) {
+                // 隔离模式下这是插件子进程崩溃后的固定结果；记一次就够，别每个块刷一行。
+                if !self.process_error_logged {
+                    self.process_error_logged = true;
+                    eprintln!(
+                        "VST3 插件「{}」处理音频失败，该轨道后续输出静音：{err}",
+                        self.id
+                    );
+                }
+                for ch in audio.iter_mut() {
+                    ch[..frames].fill(0.0);
+                }
+                return;
             }
-            for ch in audio.iter_mut() {
-                ch[..frames].fill(0.0);
-            }
-            return;
-        }
 
-        for i in 0..ENGINE_CHANNELS {
-            let n = frames.min(self.buffers.outputs[i].len());
-            audio[i][..n].copy_from_slice(&self.buffers.outputs[i][..n]);
+            for i in 0..ENGINE_CHANNELS {
+                let n = frames.min(self.buffers.outputs[i].len());
+                audio[i][..n].copy_from_slice(&self.buffers.outputs[i][..n]);
+            }
         }
 
         // 收集插件界面产生的参数变化。
@@ -548,27 +831,6 @@ impl Plugin for Vst3HostedPlugin {
                     .push((meta.id.clone(), value as f32));
             }
         }
-    }
-
-    fn save_state(&self) -> Vec<u8> {
-        match self.inner.lock() {
-            Ok(plugin) => plugin.save_state().unwrap_or_default(),
-            Err(_) => Vec::new(),
-        }
-    }
-
-    fn load_state(&mut self, state: &[u8]) -> Result<(), PluginError> {
-        let mut plugin = self
-            .inner
-            .lock()
-            .map_err(|_| PluginError::InvalidState("插件实例锁中毒".into()))?;
-        plugin
-            .load_state(state)
-            .map_err(|e| PluginError::InvalidState(e.to_string()))
-    }
-
-    fn take_param_changes(&mut self) -> Vec<(ParamId, f32)> {
-        std::mem::take(&mut self.pending_param_changes)
     }
 }
 

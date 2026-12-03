@@ -126,6 +126,7 @@ fn render(preset: &Preset, note: u8) -> Vec<f32> {
         block_size: BLOCK,
         tempo: 120.0,
         playing: true,
+        ..ProcessContext::default()
     };
     for block in 0..(hold_blocks + tail_blocks) {
         let mut l = [0.0f32; BLOCK];

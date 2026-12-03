@@ -234,6 +234,7 @@ mod tests {
             clips,
             mixer: MixerChannel::default(),
             sends: Vec::new(),
+            output: None,
             automation: Vec::new(),
             meta: None,
         }

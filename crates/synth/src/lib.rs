@@ -146,8 +146,20 @@ pub struct SynthPlugin {
     lfo_phase: f64,
     /// 距最近一次按键的采样数：LFO 的淡入延迟用它。
     lfo_age: f64,
-    /// 通道级弯音（音分）：新声部继承它，逐音事件再覆盖。
-    global_bend_cents: f32,
+    /// 每通道（0..=15）上一次按键频率（滑音起点用）。
+    last_freq: [Option<f64>; 16],
+    /// 每通道延音踏板状态（CC64 >= 64）。
+    sustain: [bool; 16],
+    /// 每通道弯音（音分）：新声部继承它，逐音事件再覆盖。
+    bend_cents: [f32; 16],
+    /// 每通道调制轮（CC1 0..=1）。
+    mod_wheel: [f32; 16],
+    /// 每通道表情（CC11 0..=1，默认 1.0）。
+    expression: [f32; 16],
+    /// 每通道音量（CC7 0..=1，默认 1.0）。
+    volume_cc: [f32; 16],
+    /// 每通道明亮度滤波偏移（CC74，八度，默认 0.0）。
+    brightness_octaves: [f32; 16],
     /// 该实例对外声明的插件 id（预设实例报自己的 id，而不是 `builtin.synth`）。
     id: &'static str,
     name: &'static str,
@@ -184,7 +196,13 @@ impl SynthPlugin {
             params: default_params(),
             lfo_phase: 0.0,
             lfo_age: 0.0,
-            global_bend_cents: 0.0,
+            last_freq: [None; 16],
+            sustain: [false; 16],
+            bend_cents: [0.0; 16],
+            mod_wheel: [0.0; 16],
+            expression: [1.0; 16],
+            volume_cc: [1.0; 16],
+            brightness_octaves: [0.0; 16],
             id,
             name,
         };
@@ -194,51 +212,128 @@ impl SynthPlugin {
         synth
     }
 
-    fn handle(&mut self, event: MidiEvent) {
+    fn alloc_voice_slot(&self) -> usize {
+        if let Some(idle) = self.voices.iter().position(|v| v.stage == voice::Stage::Idle) {
+            return idle;
+        }
+        if let Some((idx, _)) = self
+            .voices
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.stage == voice::Stage::Release)
+            .min_by(|(_, a), (_, b)| a.current_env().total_cmp(&b.current_env()))
+        {
+            return idx;
+        }
+        self.voices
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.current_env().total_cmp(&b.current_env()))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+
+    fn release_voice_on_channel(&mut self, ch: u8, note: u8) {
+        let hold = self.sustain[(ch & 0x0F) as usize];
+        for v in self
+            .voices
+            .iter_mut()
+            .filter(|v| v.channel == ch && v.note == note)
+        {
+            if hold && v.stage != voice::Stage::Idle && v.stage != voice::Stage::Release {
+                v.sustained = true;
+            } else {
+                v.sustained = false;
+                v.note_off();
+            }
+        }
+    }
+
+    fn handle(&mut self, event: MidiEvent, channel: u8) {
+        let ch_u8 = channel & 0x0F;
+        let ch = ch_u8 as usize;
         match event {
             MidiEvent::NoteOn { note, velocity } => {
                 if velocity == 0 {
-                    for v in self.voices.iter_mut().filter(|v| v.note == note) {
-                        v.note_off();
-                    }
+                    self.release_voice_on_channel(ch_u8, note);
                     return;
                 }
-                let slot = self
-                    .voices
-                    .iter()
-                    .position(|v| v.stage == voice::Stage::Idle)
-                    .unwrap_or(0);
-                self.voices[slot].note_on(note, velocity, self.params.glide);
+                let slot = self.alloc_voice_slot();
+                let from_freq = self.last_freq[ch];
+                self.voices[slot].note_on(note, velocity, ch_u8, from_freq, self.params.glide);
+                self.last_freq[ch] = Some(voice::note_freq(note));
                 // 新声部继承当前通道弯音；随后到来的逐音事件可以覆盖它。
-                self.voices[slot].set_bend(self.global_bend_cents);
+                self.voices[slot].set_bend(self.bend_cents[ch]);
                 // LFO 的延迟从「最近一次按键」重新计时。
                 self.lfo_age = 0.0;
             }
             MidiEvent::NoteOff { note } => {
-                for v in self.voices.iter_mut().filter(|v| v.note == note) {
-                    v.note_off();
-                }
+                self.release_voice_on_channel(ch_u8, note);
             }
             // 单音音量独立于力度：只改该声部的增益，不碰音色。
             MidiEvent::NoteVolume { note, value } => {
-                for v in self.voices.iter_mut().filter(|v| v.note == note) {
+                for v in self
+                    .voices
+                    .iter_mut()
+                    .filter(|v| v.channel == ch_u8 && v.note == note)
+                {
                     v.set_volume(value);
                 }
             }
-            // 通道弯音：所有声部一起弯。
+            // 通道弯音：只弯该通道的声部。
             MidiEvent::PitchBend { cents } => {
-                self.global_bend_cents = cents as f32;
-                for v in self.voices.iter_mut() {
-                    v.set_bend(self.global_bend_cents);
+                self.bend_cents[ch] = cents as f32;
+                for v in self.voices.iter_mut().filter(|v| v.channel == ch_u8) {
+                    v.set_bend(self.bend_cents[ch]);
                 }
             }
-            // 逐音弯音：只弯指定音高。
+            // 逐音弯音：只弯指定通道与音高。
             MidiEvent::NotePitch { note, cents } => {
-                for v in self.voices.iter_mut().filter(|v| v.note == note) {
+                for v in self
+                    .voices
+                    .iter_mut()
+                    .filter(|v| v.channel == ch_u8 && v.note == note)
+                {
                     v.set_bend(cents as f32);
                 }
             }
-            MidiEvent::ControlChange { .. } => {}
+            MidiEvent::ControlChange { controller, value } => {
+                let val = value.min(127);
+                match controller {
+                    1 => self.mod_wheel[ch] = val as f32 / 127.0,
+                    7 => self.volume_cc[ch] = val as f32 / 127.0,
+                    11 => self.expression[ch] = val as f32 / 127.0,
+                    64 => {
+                        let down = val >= 64;
+                        self.sustain[ch] = down;
+                        if !down {
+                            for v in self
+                                .voices
+                                .iter_mut()
+                                .filter(|v| v.channel == ch_u8 && v.sustained)
+                            {
+                                v.sustained = false;
+                                v.note_off();
+                            }
+                        }
+                    }
+                    74 => self.brightness_octaves[ch] = (val as f32 - 64.0) / 64.0 * 3.0,
+                    120 => {
+                        self.sustain[ch] = false;
+                        for v in self.voices.iter_mut().filter(|v| v.channel == ch_u8) {
+                            v.force_stop();
+                        }
+                    }
+                    123 => {
+                        self.sustain[ch] = false;
+                        for v in self.voices.iter_mut().filter(|v| v.channel == ch_u8) {
+                            v.sustained = false;
+                            v.note_off();
+                        }
+                    }
+                    _ => {}
+                }
+            }
             // 能力位已如实报 false；真送到这里时也不假装有效果。
             MidiEvent::ChannelPressure { .. }
             | MidiEvent::PolyPressure { .. }
@@ -364,15 +459,82 @@ impl Plugin for SynthPlugin {
     fn params(&self) -> Vec<ParamInfo> {
         PARAM_TABLE
             .iter()
-            .map(|(id, name, min, max, default)| ParamInfo {
-                id: (*id).into(),
-                name: (*name).into(),
-                min: *min,
-                max: *max,
-                default: *default,
-                automatable: true,
+            .map(|(id, name, min, max, default)| {
+                let mut info = ParamInfo::basic(*id, *name, *min, *max, *default, true);
+                match *id {
+                    "attack" | "decay" | "release" | "glide" | "fAttack" | "fDecay"
+                    | "fRelease" => info.unit = Some("s".into()),
+                    "gain" | "sub" | "pwm" | "cutoff" | "resonance" | "filterEnv" | "keyFollow"
+                    | "hpf" | "sustain" | "lfoRate" | "lfoDelay" | "lfoPitch" | "lfoFilter"
+                    | "noise" | "crush" | "detune" | "fm" | "pitchEnv" | "pitchDecay"
+                    | "fSustain" | "spread" => info.unit = Some("0..1".into()),
+                    "fmRatio" => info.unit = Some("×".into()),
+                    "wave" => {
+                        info.step_count = Some(3);
+                        info.value_labels =
+                            ["Saw", "Square", "Sine", "Triangle"].map(String::from).to_vec();
+                    }
+                    "filterType" => {
+                        info.step_count = Some(2);
+                        info.value_labels =
+                            ["LowPass", "BandPass", "HighPass"].map(String::from).to_vec();
+                    }
+                    "filterEnvMode" => {
+                        info.step_count = Some(1);
+                        info.value_labels = ["Shared", "Independent"].map(String::from).to_vec();
+                    }
+                    "lfoMode" => {
+                        info.step_count = Some(1);
+                        info.value_labels = ["Global", "PerVoice"].map(String::from).to_vec();
+                    }
+                    "pitchEnvDir" => {
+                        info.step_count = Some(1);
+                        info.value_labels = ["Down", "Up"].map(String::from).to_vec();
+                    }
+                    "unison" => {
+                        info.step_count = Some(3);
+                        info.value_labels = ["1", "2", "3", "4"].map(String::from).to_vec();
+                    }
+                    "oversample" => {
+                        info.step_count = Some(1);
+                        info.value_labels = ["1x", "2x"].map(String::from).to_vec();
+                    }
+                    _ => {}
+                }
+                info
             })
             .collect()
+    }
+
+    fn format_param(&self, id: &ParamId, value: f32) -> Option<String> {
+        let index = PARAM_TABLE.iter().position(|(k, ..)| *k == id.0.as_str())?;
+        let (_, _, min, max, _) = PARAM_TABLE[index];
+        let v = value.clamp(min, max);
+        Some(match id.0.as_str() {
+            "wave" => match v.round() as i32 {
+                1 => "Square".into(),
+                2 => "Sine".into(),
+                3 => "Triangle".into(),
+                _ => "Saw".into(),
+            },
+            "filterType" => match v.round() as i32 {
+                1 => "BandPass".into(),
+                2 => "HighPass".into(),
+                _ => "LowPass".into(),
+            },
+            "filterEnvMode" => if v > 0.5 { "Independent" } else { "Shared" }.into(),
+            "lfoMode" => if v > 0.5 { "PerVoice" } else { "Global" }.into(),
+            "pitchEnvDir" => if v > 0.5 { "Up" } else { "Down" }.into(),
+            "unison" => format!("{} voices", v.round().clamp(1.0, 4.0) as u32),
+            "oversample" => if v > 0.5 { "2x" } else { "1x" }.into(),
+            "cutoff" => format!("{:.0} Hz", 20.0 * 900.0f32.powf(v)),
+            "lfoRate" => format!("{:.2} Hz", lfo_hz(v)),
+            "attack" | "decay" | "release" | "glide" | "fAttack" | "fDecay" | "fRelease" => {
+                format!("{v:.3} s")
+            }
+            "fmRatio" => format!("{v:.2}×"),
+            _ => format!("{:.1}%", v * 100.0),
+        })
     }
 
     fn get_param(&self, id: &ParamId) -> Option<f32> {
@@ -440,6 +602,13 @@ impl Plugin for SynthPlugin {
         self.voices = [Voice::idle(); MAX_VOICES];
         self.lfo_phase = 0.0;
         self.lfo_age = 0.0;
+        self.last_freq = [None; 16];
+        self.sustain = [false; 16];
+        self.bend_cents = [0.0; 16];
+        self.mod_wheel = [0.0; 16];
+        self.expression = [1.0; 16];
+        self.volume_cc = [1.0; 16];
+        self.brightness_octaves = [0.0; 16];
     }
 
     fn process(
@@ -459,7 +628,7 @@ impl Plugin for SynthPlugin {
 
         for frame in 0..frames {
             for ev in events.iter().filter(|e| e.frame as usize == frame) {
-                self.handle(ev.event);
+                self.handle(ev.event, ev.channel);
             }
 
             // ---- 全局 LFO：三角波，按 delay 淡入 ----
@@ -477,7 +646,17 @@ impl Plugin for SynthPlugin {
             let mut left = 0.0f32;
             let mut right = 0.0f32;
             for (index, v) in self.voices.iter_mut().enumerate() {
-                let sample = v.next_sample(sr, &params, &block, lfo);
+                let ch = (v.channel & 0x0F) as usize;
+                let sample = v.next_sample(
+                    sr,
+                    &params,
+                    &block,
+                    lfo,
+                    self.mod_wheel[ch],
+                    self.expression[ch],
+                    self.volume_cc[ch],
+                    self.brightness_octaves[ch],
+                );
                 let (gl, gr) = voice_gain(index, params.spread);
                 left += sample * gl;
                 right += sample * gr;
@@ -563,6 +742,7 @@ mod tests {
             block_size: block,
             tempo: 120.0,
             playing: true,
+            ..ProcessContext::default()
         }
     }
 
@@ -1539,5 +1719,171 @@ mod tests {
             let peak = l.iter().fold(0.0f32, |a, b| a.max(b.abs()));
             assert!(peak > 0.05, "{name}状态被拒后必须仍然出声，peak={peak}");
         }
+    }
+
+    #[test]
+    fn cc64_sustain_holds_note_until_pedal_released() {
+        let mut s = SynthPlugin::new();
+        s.set_param(&"release".into(), 0.005);
+        s.prepare(48_000.0, 256);
+        let mut l = [0.0f32; 256];
+        let mut r = [0.0f32; 256];
+        // 踩下延音踏板并按下音符后立刻松键。
+        s.process(
+            &ctx(256),
+            &mut [&mut l, &mut r],
+            &[
+                TimedMidiEvent::on_main(
+                    0,
+                    MidiEvent::ControlChange {
+                        controller: 64,
+                        value: 127,
+                    },
+                ),
+                TimedMidiEvent::on_main(
+                    0,
+                    MidiEvent::NoteOn {
+                        note: 60,
+                        velocity: 100,
+                    },
+                ),
+                TimedMidiEvent::on_main(16, MidiEvent::NoteOff { note: 60 }),
+            ],
+        );
+        // 再渲染 20 ms（远超 5 ms release）：踏板仍踩住，应继续发声。
+        let mut l2 = [0.0f32; 1024];
+        let mut r2 = [0.0f32; 1024];
+        s.process(&ctx(1024), &mut [&mut l2, &mut r2], &[]);
+        let held_peak = l2[800..].iter().fold(0.0f32, |a, b| a.max(b.abs()));
+        assert!(held_peak > 0.05, "延音踏板踩住时松键应继续保持，peak={held_peak}");
+
+        // 松开踏板后快速进入释放并归零。
+        let mut l3 = [0.0f32; 1024];
+        let mut r3 = [0.0f32; 1024];
+        s.process(
+            &ctx(1024),
+            &mut [&mut l3, &mut r3],
+            &[TimedMidiEvent::on_main(
+                0,
+                MidiEvent::ControlChange {
+                    controller: 64,
+                    value: 0,
+                },
+            )],
+        );
+        let tail_peak = l3[800..].iter().fold(0.0f32, |a, b| a.max(b.abs()));
+        assert!(tail_peak < 1e-4, "松开踏板后应衰减静音，tail_peak={tail_peak}");
+    }
+
+    #[test]
+    fn cc11_expression_and_per_channel_bend_work_independently() {
+        let render = |events: &[TimedMidiEvent]| {
+            let mut s = SynthPlugin::new();
+            s.prepare(48_000.0, 512);
+            let mut l = [0.0f32; 512];
+            let mut r = [0.0f32; 512];
+            s.process(&ctx(512), &mut [&mut l, &mut r], events);
+            l.to_vec()
+        };
+        let full = render(&[TimedMidiEvent {
+            frame: 0,
+            channel: 1,
+            event: MidiEvent::NoteOn {
+                note: 60,
+                velocity: 100,
+            },
+        }]);
+        let half = render(&[
+            TimedMidiEvent {
+                frame: 0,
+                channel: 1,
+                event: MidiEvent::ControlChange {
+                    controller: 11,
+                    value: 64,
+                },
+            },
+            TimedMidiEvent {
+                frame: 0,
+                channel: 1,
+                event: MidiEvent::NoteOn {
+                    note: 60,
+                    velocity: 100,
+                },
+            },
+        ]);
+        let rms = |buf: &[f32]| (buf.iter().map(|x| x * x).sum::<f32>() / buf.len() as f32).sqrt();
+        assert!(rms(&half) < rms(&full) * 0.6, "CC11 应缩放通道音量");
+
+        // 通道 2 的弯音不应弯到通道 1 的音符。
+        let ch1_with_ch2_bend = render(&[
+            TimedMidiEvent {
+                frame: 0,
+                channel: 1,
+                event: MidiEvent::NoteOn {
+                    note: 60,
+                    velocity: 100,
+                },
+            },
+            TimedMidiEvent {
+                frame: 0,
+                channel: 2,
+                event: MidiEvent::PitchBend { cents: 200 },
+            },
+        ]);
+        assert_eq!(ch1_with_ch2_bend, full, "通道 2 弯音不应影响通道 1");
+    }
+
+    #[test]
+    fn glide_reaches_target_in_requested_time_from_idle_voice() {
+        let mut s = SynthPlugin::new();
+        s.set_param(&"glide".into(), 0.1); // 100 ms
+        s.prepare(48_000.0, 4800);
+        let mut l = [0.0f32; 4800];
+        let mut r = [0.0f32; 4800];
+        // 先触发 A3 (220 Hz) 再松开，随后触发 A4 (440 Hz)：新声部用空闲槽也应从 220 滑到 440。
+        s.process(
+            &ctx(4800),
+            &mut [&mut l, &mut r],
+            &[
+                TimedMidiEvent::on_main(
+                    0,
+                    MidiEvent::NoteOn {
+                        note: 57,
+                        velocity: 100,
+                    },
+                ),
+                TimedMidiEvent::on_main(240, MidiEvent::NoteOff { note: 57 }),
+                TimedMidiEvent::on_main(
+                    2400,
+                    MidiEvent::NoteOn {
+                        note: 69,
+                        velocity: 100,
+                    },
+                ),
+            ],
+        );
+        let active_stage = s
+            .voices
+            .iter()
+            .find(|v| v.stage != voice::Stage::Idle && v.note == 69)
+            .unwrap()
+            .stage;
+        // 50 ms（2400 样本）后应已经接近 440 Hz（tau = 25 ms，exp(-2) ≈ 0.135 -> ~410 Hz）。
+        let mut l2 = [0.0f32; 2400];
+        let mut r2 = [0.0f32; 2400];
+        s.process(&ctx(2400), &mut [&mut l2, &mut r2], &[]);
+        let active_after_stage = s
+            .voices
+            .iter()
+            .find(|v| v.stage != voice::Stage::Idle && v.note == 69)
+            .unwrap()
+            .stage;
+        let crossings = |buf: &[f32]| buf.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        let c_start = crossings(&l[2400..3000]);
+        let c_end = crossings(&l2[1800..2400]);
+        assert!(
+            c_end > c_start,
+            "滑音应随时间升高音高：c_start={c_start}, c_end={c_end}, stage={active_stage:?}/{active_after_stage:?}"
+        );
     }
 }

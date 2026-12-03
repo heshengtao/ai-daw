@@ -40,7 +40,7 @@
 //!    与 `Retained` 的释放撞成过度释放（崩在关闭动画 `_NSWindowTransformAnimation dealloc`）。
 //!    建窗后必须显式关掉，并且插件窗口不需要关窗动画（`setAnimationBehavior(None)`）。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -56,10 +56,11 @@ use objc2_app_kit::{
 };
 use objc2_audio_toolbox::{
     kAudioUnitType_Effect, kAudioUnitType_MusicDevice, kAudioUnitType_MusicEffect,
-    AUAudioFrameCount, AUAudioUnit, AUAudioUnitBus, AUAudioUnitStatus, AUEventSampleTimeImmediate,
-    AUParameter, AUParameterTree, AURenderPullInputBlock, AudioComponent, AudioComponentCopyName,
-    AudioComponentDescription, AudioComponentFindNext, AudioComponentGetDescription,
-    AudioComponentInstantiationOptions, AudioUnitParameterOptions, AudioUnitRenderActionFlags,
+    AUAudioFrameCount, AUAudioUnit, AUAudioUnitBus, AUAudioUnitStatus,
+    AUEventSampleTimeImmediate, AUHostTransportStateFlags, AUParameter, AUParameterTree,
+    AURenderPullInputBlock, AudioComponent, AudioComponentCopyName, AudioComponentDescription,
+    AudioComponentFindNext, AudioComponentGetDescription, AudioComponentInstantiationOptions,
+    AudioUnitParameterOptions, AudioUnitParameterUnit, AudioUnitRenderActionFlags,
 };
 use objc2_avf_audio::AVAudioFormat;
 use objc2_core_audio_types::{
@@ -73,9 +74,9 @@ use objc2_foundation::{
 };
 
 use ai_daw_plugin_api::{
-    pitch_bend_midi_bytes_on, IoLayout, MidiEvent as HostEvent, NoteExpressionSupport, ParamId,
-    ParamInfo, Plugin, PluginCapabilities, PluginDescriptor, PluginError, PluginKind,
-    ProcessContext, TimedMidiEvent,
+    pitch_bend_midi_bytes_on, FactoryPreset, IoLayout, MidiEvent as HostEvent,
+    NoteExpressionSupport, ParamId, ParamInfo, Plugin, PluginCapabilities, PluginDescriptor,
+    PluginError, PluginKind, ProcessContext, TimedMidiEvent,
 };
 
 use crate::error::HostError;
@@ -438,6 +439,11 @@ impl Drop for AuInstance {
                 drop(editor);
             }
             if let Some(SendRetained(au)) = au {
+                // 清空宿主的传输与音乐上下文回调指针，避免在 deallocate 过程中回调到已释放的 Box。
+                unsafe {
+                    au.setMusicalContextBlock(std::ptr::null_mut());
+                    au.setTransportStateBlock(std::ptr::null_mut());
+                }
                 if allocated {
                     // SAFETY: 只有在没有别的持有者时才会走到这里（`Arc` 的最后一份）。
                     unsafe { au.deallocateRenderResources() };
@@ -448,10 +454,11 @@ impl Drop for AuInstance {
     }
 }
 
-/// 建实例的产物：`AUAudioUnit` 与它的参数树。
+/// 建实例的产物：`AUAudioUnit`、参数树与出厂预设清单。
 struct NewInstance {
     au: Retained<AUAudioUnit>,
     tree: Option<Retained<AUParameterTree>>,
+    presets: Vec<(FactoryPreset, isize)>,
 }
 
 // SAFETY: 与 `AuInstance` 同：两个 `Retained` 只在 `on_main_thread` 的返回值里跨线程搬一次。
@@ -462,7 +469,29 @@ fn build_instance_on_main(desc: AuDesc) -> Result<NewInstance, HostError> {
     let au = instantiate_on_main(desc)?;
     // SAFETY: 实例刚建好，合法。
     let tree = unsafe { au.parameterTree() };
-    Ok(NewInstance { au, tree })
+    let presets = unsafe { au.factoryPresets() }
+        .map(|arr| {
+            arr.to_vec()
+                .into_iter()
+                .enumerate()
+                .map(|(index, p)| {
+                    let name = unsafe { p.name() }.to_string();
+                    let number = unsafe { p.number() };
+                    (
+                        FactoryPreset {
+                            index,
+                            unit_id: number as i32,
+                            name,
+                            location: None,
+                            load_key: None,
+                        },
+                        number,
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(NewInstance { au, tree, presets })
 }
 
 /// 实例化一个 `AUAudioUnit`。**必须在主线程调用。**
@@ -530,6 +559,7 @@ fn instantiate_async(desc: AuDesc) -> Option<Retained<AUAudioUnit>> {
 // 参数
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct AuParamMeta {
     address: u64,
     id: ParamId,
@@ -538,6 +568,10 @@ struct AuParamMeta {
     max: f32,
     default: f32,
     automatable: bool,
+    unit: Option<String>,
+    step_count: Option<u32>,
+    value_labels: Vec<String>,
+    is_bypass: bool,
 }
 
 /// 读出一个 AU 的参数表。
@@ -554,16 +588,43 @@ fn collect_params(tree: Option<&AUParameterTree>) -> Vec<AuParamMeta> {
             // SAFETY: 参数对象来自参数树。
             unsafe {
                 let address = param.address();
+                let name = param.displayName().to_string();
+                let min = param.minValue();
+                let max = param.maxValue();
+                let unit_name = param
+                    .unitName()
+                    .map(|s| s.to_string())
+                    .filter(|s| !s.is_empty());
+                let value_labels: Vec<String> = param
+                    .valueStrings()
+                    .map(|arr| arr.to_vec().into_iter().map(|s| s.to_string()).collect())
+                    .unwrap_or_default();
+                let unit_kind = param.unit();
+                let step_count = if !value_labels.is_empty() {
+                    Some((value_labels.len() as u32).saturating_sub(1))
+                } else if unit_kind == AudioUnitParameterUnit::Boolean {
+                    Some(1)
+                } else if unit_kind == AudioUnitParameterUnit::Indexed {
+                    let span = (max - min).round();
+                    (span >= 1.0 && span <= 10_000.0).then_some(span as u32)
+                } else {
+                    None
+                };
+                let is_bypass = name.eq_ignore_ascii_case("bypass");
                 AuParamMeta {
                     address,
                     id: ParamId(address.to_string()),
-                    name: param.displayName().to_string(),
-                    min: param.minValue(),
-                    max: param.maxValue(),
+                    name,
+                    min,
+                    max,
                     default: param.value(),
                     automatable: param
                         .flags()
                         .contains(AudioUnitParameterOptions::Flag_IsWritable),
+                    unit: unit_name,
+                    step_count,
+                    value_labels,
+                    is_bypass,
                 }
             }
         })
@@ -632,6 +693,8 @@ fn load_state_here(shared: &Arc<Mutex<AuInstance>>, state: &[u8]) -> Result<(), 
 struct InputBuffer {
     channels: [*const f32; ENGINE_CHANNELS],
     frames: usize,
+    sidechain: [*const f32; ENGINE_CHANNELS],
+    sidechain_frames: usize,
 }
 
 // SAFETY: 里面的指针只是本块输入的只读视图，写入与读取都在音频线程上、且受 `AuHostedPlugin`
@@ -670,18 +733,144 @@ type MidiBlock = RcBlock<dyn Fn(i64, u8, isize, NonNull<u8>)>;
 /// `AUAudioUnit.renderBlock` / `scheduleMIDIEventBlock` 返回的是**借来的** block，而我们的配置
 /// 跑在主线程的一次派发里——那块任务一结束，主线程的 autorelease pool 就可能把它回收掉，
 /// 音频线程再去调就是野指针（实测直接闪退在 `Block::call`）。
+/// 传输与节拍上下文（堆分配固定地址，供 `AUHostMusicalContextBlock` / `AUHostTransportStateBlock` 读取）。
+#[repr(C)]
+struct AuTransportState {
+    tempo: f64,
+    time_sig_num: f64,
+    time_sig_den: isize,
+    ppq_position: f64,
+    sample_offset_to_next_beat: isize,
+    bar_start_ppq: f64,
+    sample_position: f64,
+    loop_start_ppq: f64,
+    loop_end_ppq: f64,
+    playing: bool,
+    looping: bool,
+    changed: bool,
+}
+
+impl Default for AuTransportState {
+    fn default() -> Self {
+        Self {
+            tempo: 120.0,
+            time_sig_num: 4.0,
+            time_sig_den: 4,
+            ppq_position: 0.0,
+            sample_offset_to_next_beat: 0,
+            bar_start_ppq: 0.0,
+            sample_position: 0.0,
+            loop_start_ppq: 0.0,
+            loop_end_ppq: 0.0,
+            playing: false,
+            looping: false,
+            changed: false,
+        }
+    }
+}
+
+/// 音乐上下文块。
+type MusicalContextBlock = RcBlock<
+    dyn Fn(*mut f64, *mut f64, *mut isize, *mut f64, *mut isize, *mut f64) -> Bool,
+>;
+
+/// 传输状态块。
+type TransportStateBlock =
+    RcBlock<dyn Fn(*mut AUHostTransportStateFlags, *mut f64, *mut f64, *mut f64) -> Bool>;
+
+fn make_musical_context_block(ctx: *const AuTransportState) -> MusicalContextBlock {
+    let addr = ctx as usize;
+    RcBlock::new(
+        move |tempo: *mut f64,
+              ts_num: *mut f64,
+              ts_den: *mut isize,
+              beat_pos: *mut f64,
+              offset_next_beat: *mut isize,
+              downbeat_pos: *mut f64|
+              -> Bool {
+            let st = unsafe { &*(addr as *const AuTransportState) };
+            unsafe {
+                if !tempo.is_null() {
+                    *tempo = st.tempo;
+                }
+                if !ts_num.is_null() {
+                    *ts_num = st.time_sig_num;
+                }
+                if !ts_den.is_null() {
+                    *ts_den = st.time_sig_den;
+                }
+                if !beat_pos.is_null() {
+                    *beat_pos = st.ppq_position;
+                }
+                if !offset_next_beat.is_null() {
+                    *offset_next_beat = st.sample_offset_to_next_beat;
+                }
+                if !downbeat_pos.is_null() {
+                    *downbeat_pos = st.bar_start_ppq;
+                }
+            }
+            Bool::YES
+        },
+    )
+}
+
+fn make_transport_state_block(ctx: *const AuTransportState) -> TransportStateBlock {
+    let addr = ctx as usize;
+    RcBlock::new(
+        move |flags: *mut AUHostTransportStateFlags,
+              sample_pos: *mut f64,
+              cycle_start: *mut f64,
+              cycle_end: *mut f64|
+              -> Bool {
+            let st = unsafe { &*(addr as *const AuTransportState) };
+            unsafe {
+                if !flags.is_null() {
+                    let mut f = AUHostTransportStateFlags::empty();
+                    if st.playing {
+                        f |= AUHostTransportStateFlags::Moving;
+                    }
+                    if st.looping {
+                        f |= AUHostTransportStateFlags::Cycling;
+                    }
+                    if st.changed {
+                        f |= AUHostTransportStateFlags::Changed;
+                    }
+                    *flags = f;
+                }
+                if !sample_pos.is_null() {
+                    *sample_pos = st.sample_position;
+                }
+                if !cycle_start.is_null() {
+                    *cycle_start = st.loop_start_ppq;
+                }
+                if !cycle_end.is_null() {
+                    *cycle_end = st.loop_end_ppq;
+                }
+            }
+            Bool::YES
+        },
+    )
+}
+
 struct RenderHandles {
     render: RenderBlock,
     midi: Option<MidiBlock>,
     pull: PullBlock,
+    _musical_ctx: MusicalContextBlock,
+    _transport_state: TransportStateBlock,
 }
 
 // SAFETY: 这些 block 句柄由 AU 持有并保证在它存活期间有效；它们只在音频线程上被调用，
 // 创建/销毁发生在控制侧线程。`PullBlock` 捕获的是 `InputBuffer` 的稳定地址（`Box`）。
 unsafe impl Send for RenderHandles {}
 
-/// 把宿主当前块的输入交给 AU。
-unsafe fn copy_input(ctx: &InputBuffer, frames: usize, io_data: *mut AudioBufferList) {
+/// 把宿主当前块的输入交给 AU（`bus == 0` 为主输入，`bus == 1` 为侧链输入）。
+unsafe fn copy_input(
+    ctx: &InputBuffer,
+    frames: usize,
+    bus: isize,
+    io_data: *mut AudioBufferList,
+) {
     if io_data.is_null() {
         return;
     }
@@ -690,18 +879,30 @@ unsafe fn copy_input(ctx: &InputBuffer, frames: usize, io_data: *mut AudioBuffer
     let count = abl.mNumberBuffers as usize;
     // SAFETY: `mBuffers` 后面跟着 `count` 个 `AudioBuffer`（变长数组）。
     let buffers = unsafe { std::slice::from_raw_parts_mut(abl.mBuffers.as_mut_ptr(), count) };
-    let n = frames.min(ctx.frames);
+    let (ptrs, avail) = if bus == 1 {
+        (&ctx.sidechain, ctx.sidechain_frames)
+    } else {
+        (&ctx.channels, ctx.frames)
+    };
+    let n = frames.min(avail);
     for (i, buf) in buffers.iter_mut().enumerate() {
-        let src_ptr = ctx.channels.get(i).copied().unwrap_or(std::ptr::null());
-        if src_ptr.is_null() || buf.mData.is_null() || n == 0 {
+        if buf.mData.is_null() || frames == 0 {
             buf.mDataByteSize = 0;
             continue;
         }
-        // SAFETY: 通道指针指向本块输入（长度 >= n），目标缓冲区由 AU 提供且长度 >= n。
-        let src = unsafe { std::slice::from_raw_parts(src_ptr, n) };
-        let dst = unsafe { std::slice::from_raw_parts_mut(buf.mData as *mut f32, n) };
-        dst.copy_from_slice(src);
-        buf.mDataByteSize = (n * std::mem::size_of::<f32>()) as u32;
+        let dst = unsafe { std::slice::from_raw_parts_mut(buf.mData as *mut f32, frames) };
+        let src_ptr = ptrs.get(i).copied().unwrap_or(std::ptr::null());
+        if src_ptr.is_null() || n == 0 {
+            dst.fill(0.0);
+        } else {
+            // SAFETY: 通道指针指向本块输入（长度 >= n），目标缓冲区由 AU 提供且长度 >= frames。
+            let src = unsafe { std::slice::from_raw_parts(src_ptr, n) };
+            dst[..n].copy_from_slice(src);
+            if n < frames {
+                dst[n..].fill(0.0);
+            }
+        }
+        buf.mDataByteSize = (frames * std::mem::size_of::<f32>()) as u32;
     }
 }
 
@@ -712,19 +913,19 @@ fn make_pull_block(ctx: *const InputBuffer) -> PullBlock {
         move |_flags: NonNull<AudioUnitRenderActionFlags>,
               _ts: NonNull<AudioTimeStamp>,
               frames: AUAudioFrameCount,
-              _bus: isize,
+              bus: isize,
               io_data: NonNull<AudioBufferList>|
               -> AUAudioUnitStatus {
             // SAFETY: 地址来自 `AuHostedPlugin` 里那个地址稳定的 `Box<InputBuffer>`。
             let ctx = unsafe { &*(addr as *const InputBuffer) };
-            unsafe { copy_input(ctx, frames as usize, io_data.as_ptr()) };
+            unsafe { copy_input(ctx, frames as usize, bus, io_data.as_ptr()) };
             NO_ERR
         },
     )
 }
 
-/// 立体声浮点非交错流格式。
-fn stream_format(sample_rate: f64) -> AudioStreamBasicDescription {
+/// 浮点非交错流格式（按通道数配置）。
+fn stream_format_ch(sample_rate: f64, channels: u32) -> AudioStreamBasicDescription {
     AudioStreamBasicDescription {
         mSampleRate: sample_rate,
         mFormatID: kAudioFormatLinearPCM,
@@ -732,10 +933,15 @@ fn stream_format(sample_rate: f64) -> AudioStreamBasicDescription {
         mBytesPerPacket: 4,
         mFramesPerPacket: 1,
         mBytesPerFrame: 4,
-        mChannelsPerFrame: ENGINE_CHANNELS as u32,
+        mChannelsPerFrame: channels,
         mBitsPerChannel: 32,
         mReserved: 0,
     }
+}
+
+/// 立体声浮点非交错流格式。
+fn stream_format(sample_rate: f64) -> AudioStreamBasicDescription {
+    stream_format_ch(sample_rate, ENGINE_CHANNELS as u32)
 }
 
 /// 给总线设格式。`AUAudioUnitBus` 的格式是 `AVAudioFormat`（绑定里没生成 `setFormat:`），
@@ -751,10 +957,12 @@ fn set_bus_format(bus: &AUAudioUnitBus, format: &AVAudioFormat) -> bool {
 fn configure_on_main(
     shared: &Arc<Mutex<AuInstance>>,
     has_input: bool,
+    enable_sidechain: bool,
     sample_rate: f64,
     block_size: usize,
     input_ctx: usize,
-) -> Option<RenderHandles> {
+    transport_ctx: usize,
+) -> Option<(RenderHandles, u8)> {
     let mut inst = shared.lock().ok()?;
     let au = Retained::clone(inst.au_ref());
     // SAFETY: 所有调用都针对合法实例；AVAudioFormat 由我们的 ASBD 构造。
@@ -779,6 +987,7 @@ fn configure_on_main(
         }
         // 总线默认是「未启用」的；不启用渲染时会报 NoConnection（输入也拿不到）。
         out_bus.setEnabled(true);
+        let mut sc_ch = 0u8;
         if has_input {
             let ins = au.inputBusses();
             if ins.count() == 0 {
@@ -789,6 +998,24 @@ fn configure_on_main(
                 return None;
             }
             in_bus.setEnabled(true);
+            if enable_sidechain && ins.count() >= 2 {
+                let sc_bus = ins.objectAtIndexedSubscript(1);
+                if set_bus_format(&sc_bus, &av_format) {
+                    sc_bus.setEnabled(true);
+                    sc_ch = 2;
+                } else {
+                    let mono_fmt = stream_format_ch(sample_rate, 1);
+                    if let Some(mono_av) = AVAudioFormat::initWithStreamDescription(
+                        AVAudioFormat::alloc(),
+                        NonNull::from(&mono_fmt),
+                    ) {
+                        if set_bus_format(&sc_bus, &mono_av) {
+                            sc_bus.setEnabled(true);
+                            sc_ch = 1;
+                        }
+                    }
+                }
+            }
         }
 
         // 注意：`AUAudioFrameCount` 在绑定里是 u32，但运行时 `setMaximumFramesToRender:` 的实际
@@ -816,11 +1043,25 @@ fn configure_on_main(
             None
         };
 
+        let musical_ctx = make_musical_context_block(transport_ctx as *const AuTransportState);
+        let transport_state = make_transport_state_block(transport_ctx as *const AuTransportState);
+        au.setMusicalContextBlock(RcBlock::as_ptr(&musical_ctx));
+        au.setTransportStateBlock(RcBlock::as_ptr(&transport_state));
+
         au.allocateRenderResourcesAndReturnError().ok()?;
         inst.allocated = true;
 
         let pull = make_pull_block(input_ctx as *const InputBuffer);
-        Some(RenderHandles { render, midi, pull })
+        Some((
+            RenderHandles {
+                render,
+                midi,
+                pull,
+                _musical_ctx: musical_ctx,
+                _transport_state: transport_state,
+            },
+            sc_ch,
+        ))
     }
 }
 
@@ -835,21 +1076,31 @@ pub struct AuHostedPlugin {
     name: String,
     kind: PluginKind,
     io: IoLayout,
-    params: Vec<AuParamMeta>,
+    params: Arc<Vec<AuParamMeta>>,
+    presets: Arc<Vec<(FactoryPreset, isize)>>,
     sample_rate: f64,
     block_size: usize,
     /// 配置好之后才有；渲染全靠它。
     handles: Option<RenderHandles>,
     /// 效果器的输入暂存（同时也被拉取块通过 `input_ctx` 读取）。
     in_buf: Vec<Vec<f32>>,
+    /// 辅助侧链输入暂存（总线 1）。
+    sc_buf: Vec<Vec<f32>>,
+    sidechain_ch: u8,
     out_buf: Vec<Vec<f32>>,
     /// 拉取块的上下文；堆分配，地址稳定。
     input_ctx: Box<InputBuffer>,
+    /// 传输/节拍回调上下文；堆分配，地址稳定。
+    transport_ctx: Box<AuTransportState>,
+    prev_playing: bool,
+    expected_next_sample: Option<i64>,
     /// 已渲染的采样数（作为时间戳给插件，音源会拿它调度 MIDI）。
     sample_position: u64,
     pending: Vec<(ParamId, f32)>,
     /// 通道弯音范围（半音）。
     pitch_bend_range: f32,
+    /// 插件自报处理延迟（采样数）。
+    latency: usize,
 }
 
 impl AuHostedPlugin {
@@ -865,15 +1116,21 @@ impl AuHostedPlugin {
             Ok(result) => result?,
             Err(_) => build_instance_on_main(desc)?,
         };
-        let NewInstance { au, tree } = instance;
+        let NewInstance { au, tree, presets } = instance;
 
         let kind = desc.kind();
         let name = unsafe { au.audioUnitName() }
             .map(|n| n.to_string())
             .unwrap_or_else(|| owned_id.clone());
-        let params = collect_params(tree.as_deref());
+        let params = Arc::new(collect_params(tree.as_deref()));
+        let presets = Arc::new(presets);
         let inputs = if kind == PluginKind::Effect {
             ENGINE_CHANNELS
+        } else {
+            0
+        };
+        let initial_sc = if kind == PluginKind::Effect && unsafe { au.inputBusses().count() } >= 2 {
+            2
         } else {
             0
         };
@@ -893,18 +1150,27 @@ impl AuHostedPlugin {
                 outputs: ENGINE_CHANNELS as u16,
             },
             params,
+            presets,
             sample_rate: 48_000.0,
             block_size: DEFAULT_BLOCK,
             handles: None,
             in_buf: vec![vec![0.0; DEFAULT_BLOCK]; ENGINE_CHANNELS],
+            sc_buf: vec![vec![0.0; DEFAULT_BLOCK]; ENGINE_CHANNELS],
+            sidechain_ch: initial_sc,
             out_buf: vec![vec![0.0; DEFAULT_BLOCK]; ENGINE_CHANNELS],
             input_ctx: Box::new(InputBuffer {
                 channels: [std::ptr::null(); ENGINE_CHANNELS],
                 frames: 0,
+                sidechain: [std::ptr::null(); ENGINE_CHANNELS],
+                sidechain_frames: 0,
             }),
+            transport_ctx: Box::new(AuTransportState::default()),
+            prev_playing: false,
+            expected_next_sample: None,
             sample_position: 0,
             pending: Vec::new(),
             pitch_bend_range: 2.0,
+            latency: 0,
         })
     }
 
@@ -912,8 +1178,49 @@ impl AuHostedPlugin {
     pub fn editor_handle(&self) -> AuEditorHandle {
         AuEditorHandle {
             shared: Arc::clone(&self.shared),
+            params: Arc::clone(&self.params),
+            presets: Arc::clone(&self.presets),
         }
     }
+}
+
+fn format_param_here(shared: &Arc<Mutex<AuInstance>>, address: u64, value: f32) -> Option<String> {
+    let inst = shared.lock().ok()?;
+    let tree = inst.tree.as_deref()?;
+    let param = unsafe { tree.parameterWithAddress(address) }?;
+    let val = value;
+    Some(unsafe { param.stringFromValue(&val) }.to_string())
+}
+
+fn load_preset_here(shared: &Arc<Mutex<AuInstance>>, number: isize) -> Result<(), String> {
+    let inst = shared.lock().map_err(|_| "AU 实例锁中毒".to_string())?;
+    let au = inst.au_ref();
+    let presets =
+        unsafe { au.factoryPresets() }.ok_or_else(|| "AU 插件未提供出厂预设".to_string())?;
+    for preset in presets.to_vec() {
+        if unsafe { preset.number() } == number {
+            unsafe { au.setCurrentPreset(Some(&preset)) };
+            return Ok(());
+        }
+    }
+    Err(format!("未找到 AU 预设编号 {number}"))
+}
+
+fn read_params_here(shared: &Arc<Mutex<AuInstance>>) -> BTreeMap<String, f32> {
+    let Ok(inst) = shared.lock() else {
+        return BTreeMap::new();
+    };
+    let Some(tree) = inst.tree.as_deref() else {
+        return BTreeMap::new();
+    };
+    let all: Retained<NSArray<AUParameter>> = unsafe { tree.allParameters() };
+    let mut out = BTreeMap::new();
+    for param in all.to_vec() {
+        unsafe {
+            out.insert(param.address().to_string(), param.value());
+        }
+    }
+    out
 }
 
 impl Plugin for AuHostedPlugin {
@@ -944,14 +1251,42 @@ impl Plugin for AuHostedPlugin {
         self.params
             .iter()
             .map(|p| ParamInfo {
-                id: p.id.clone(),
-                name: p.name.clone(),
-                min: p.min,
-                max: p.max,
-                default: p.default,
-                automatable: p.automatable,
+                unit: p.unit.clone(),
+                step_count: p.step_count,
+                value_labels: p.value_labels.clone(),
+                is_bypass: p.is_bypass,
+                ..ParamInfo::basic(
+                    p.id.clone(),
+                    p.name.clone(),
+                    p.min,
+                    p.max,
+                    p.default,
+                    p.automatable,
+                )
             })
             .collect()
+    }
+
+    fn format_param(&self, id: &ParamId, value: f32) -> Option<String> {
+        let meta = self.params.iter().find(|p| &p.id == id)?;
+        format_param_here(&self.shared, meta.address, value)
+    }
+
+    fn factory_presets(&self) -> Vec<FactoryPreset> {
+        self.presets.iter().map(|(p, _)| p.clone()).collect()
+    }
+
+    fn load_factory_preset(&mut self, index: usize) -> Result<(), PluginError> {
+        let (_, number) = self.presets.get(index).ok_or_else(|| {
+            PluginError::OperationFailed(format!("预设序号 {index} 超出范围"))
+        })?;
+        let number = *number;
+        let shared = Arc::clone(&self.shared);
+        let res = match crate::dispatch::on_main_thread(move || load_preset_here(&shared, number)) {
+            Ok(r) => r,
+            Err(_) => load_preset_here(&self.shared, number),
+        };
+        res.map_err(PluginError::OperationFailed)
     }
 
     fn get_param(&self, id: &ParamId) -> Option<f32> {
@@ -990,6 +1325,14 @@ impl Plugin for AuHostedPlugin {
             for ch in self.in_buf.iter_mut() {
                 ch.resize(self.block_size, 0.0);
             }
+            for ch in self.sc_buf.iter_mut() {
+                ch.resize(self.block_size, 0.0);
+            }
+        }
+        for ch in self.sc_buf.iter_mut() {
+            if ch.len() < self.block_size {
+                ch.resize(self.block_size, 0.0);
+            }
         }
         for ch in self.out_buf.iter_mut() {
             ch.resize(self.block_size, 0.0);
@@ -997,28 +1340,56 @@ impl Plugin for AuHostedPlugin {
 
         // 重配要在主线程做（总线格式 / allocate 都偏主线程）。
         let has_input = self.io.inputs > 0;
+        let enable_sidechain = self.sidechain_ch > 0;
         let input_ctx = &*self.input_ctx as *const InputBuffer as usize;
+        let transport_ctx = &*self.transport_ctx as *const AuTransportState as usize;
         let sr = self.sample_rate;
         let bs = self.block_size;
         let shared = Arc::clone(&self.shared);
         let fallback = Arc::clone(&shared);
-        let handles = match crate::dispatch::on_main_thread(move || {
-            configure_on_main(&shared, has_input, sr, bs, input_ctx)
+        let configured = match crate::dispatch::on_main_thread(move || {
+            configure_on_main(
+                &shared,
+                has_input,
+                enable_sidechain,
+                sr,
+                bs,
+                input_ctx,
+                transport_ctx,
+            )
         }) {
             Ok(result) => result,
             // 主线程已退出：退回就地配置。线程不理想，但总比整条加载不出来强。
-            Err(_) => configure_on_main(&fallback, has_input, sr, bs, input_ctx),
+            Err(_) => configure_on_main(
+                &fallback,
+                has_input,
+                enable_sidechain,
+                sr,
+                bs,
+                input_ctx,
+                transport_ctx,
+            ),
         };
-        if handles.is_none() {
+        if configured.is_none() {
             eprintln!("AU 插件激活失败：{}", self.id);
         }
-        self.handles = handles;
+        match configured {
+            Some((handles, sc_ch)) => {
+                self.handles = Some(handles);
+                self.sidechain_ch = sc_ch;
+            }
+            None => {
+                self.handles = None;
+            }
+        }
         // 参数值只有在**分配了渲染资源之后**才读得到（AUv2 桥在未初始化时读会报 -10867 并给 0），
         // 所以「默认值」在这里补读一次——此刻的值就是插件刚加载完的初始值。
         if self.handles.is_some() {
             if let Ok(inst) = self.shared.lock() {
+                let lat_secs = unsafe { inst.au_ref().latency() };
+                self.latency = (lat_secs * self.sample_rate).round().max(0.0) as usize;
                 if let Some(tree) = inst.tree.as_deref() {
-                    for meta in self.params.iter_mut() {
+                    for meta in Arc::make_mut(&mut self.params).iter_mut() {
                         // SAFETY: 参数树与地址都来自这个实例。
                         if let Some(param) = unsafe { tree.parameterWithAddress(meta.address) } {
                             // SAFETY: 参数对象来自参数树。
@@ -1032,7 +1403,7 @@ impl Plugin for AuHostedPlugin {
 
     fn set_pitch_bend_range(&mut self, semitones: f32) {
         self.pitch_bend_range = if semitones.is_finite() && semitones > 0.0 {
-            semitones.clamp(0.01, 24.0)
+            semitones.clamp(0.01, 48.0)
         } else {
             2.0
         };
@@ -1047,11 +1418,60 @@ impl Plugin for AuHostedPlugin {
         unsafe { inst.au_ref().reset() };
     }
 
+    fn sidechain_channels(&self) -> u8 {
+        self.sidechain_ch
+    }
+
     fn process(
         &mut self,
-        _ctx: &ProcessContext,
+        ctx: &ProcessContext,
         audio: &mut [&mut [f32]],
         events: &[TimedMidiEvent],
+    ) {
+        self.process_internal(ctx, audio, events, None);
+    }
+
+    fn process_with_sidechain(
+        &mut self,
+        ctx: &ProcessContext,
+        audio: &mut [&mut [f32]],
+        events: &[TimedMidiEvent],
+        key: Option<&[&[f32]]>,
+    ) {
+        self.process_internal(ctx, audio, events, key);
+    }
+
+    fn save_state(&self) -> Vec<u8> {
+        let shared = Arc::clone(&self.shared);
+        crate::dispatch::on_main_thread(move || save_state_here(&shared))
+            .unwrap_or_else(|_| save_state_here(&self.shared))
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> Result<(), PluginError> {
+        let shared = Arc::clone(&self.shared);
+        let moved = state.to_vec();
+        match crate::dispatch::on_main_thread(move || load_state_here(&shared, &moved)) {
+            Ok(result) => result,
+            Err(_) => load_state_here(&self.shared, state),
+        }
+    }
+
+    fn take_param_changes(&mut self) -> Vec<(ParamId, f32)> {
+        std::mem::take(&mut self.pending)
+    }
+
+    fn latency_samples(&self) -> usize {
+        self.latency
+    }
+}
+
+impl AuHostedPlugin {
+    fn process_internal(
+        &mut self,
+        ctx: &ProcessContext,
+        audio: &mut [&mut [f32]],
+        events: &[TimedMidiEvent],
+        key: Option<&[&[f32]]>,
     ) {
         let frames = audio.first().map_or(0, |c| c.len());
         if frames == 0 || audio.len() < ENGINE_CHANNELS {
@@ -1094,6 +1514,66 @@ impl Plugin for AuHostedPlugin {
             self.input_ctx.channels[i] = self.in_buf[i].as_ptr();
         }
         self.input_ctx.frames = frames;
+        if self.sidechain_ch > 0 {
+            if self.sc_buf[0].len() < frames {
+                for ch in self.sc_buf.iter_mut() {
+                    ch.resize(frames, 0.0);
+                }
+            }
+            for ch in self.sc_buf.iter_mut() {
+                ch[..frames].fill(0.0);
+            }
+            if let Some(key) = key {
+                let key_ch = key.len();
+                for (ci, ch) in self.sc_buf.iter_mut().enumerate().take(self.sidechain_ch as usize) {
+                    if let Some(src) = key.get(ci).or_else(|| (key_ch == 1).then(|| &key[0])) {
+                        let n = frames.min(src.len());
+                        ch[..n].copy_from_slice(&src[..n]);
+                    }
+                }
+            }
+            for i in 0..ENGINE_CHANNELS {
+                self.input_ctx.sidechain[i] = self.sc_buf[i].as_ptr();
+            }
+            self.input_ctx.sidechain_frames = frames;
+        } else {
+            self.input_ctx.sidechain = [std::ptr::null(); ENGINE_CHANNELS];
+            self.input_ctx.sidechain_frames = 0;
+        }
+
+        let jumped = self.expected_next_sample != Some(ctx.sample_position);
+        let changed = jumped || self.prev_playing != ctx.playing;
+        self.prev_playing = ctx.playing;
+        self.expected_next_sample = if ctx.playing {
+            Some(ctx.sample_position.saturating_add(frames as i64))
+        } else {
+            Some(ctx.sample_position)
+        };
+        let beat_frac = ctx.ppq_position.fract();
+        let samples_per_beat = if ctx.tempo > 0.0 {
+            self.sample_rate * 60.0 / ctx.tempo
+        } else {
+            0.0
+        };
+        let to_next_beat = if beat_frac > 1e-6 {
+            ((1.0 - beat_frac) * samples_per_beat).round() as isize
+        } else {
+            0
+        };
+        *self.transport_ctx = AuTransportState {
+            tempo: ctx.tempo,
+            time_sig_num: f64::from(ctx.time_sig_num.max(1)),
+            time_sig_den: isize::from(ctx.time_sig_den.max(1)),
+            ppq_position: ctx.ppq_position,
+            sample_offset_to_next_beat: to_next_beat,
+            bar_start_ppq: ctx.bar_start_ppq,
+            sample_position: ctx.sample_position as f64,
+            loop_start_ppq: ctx.loop_start_ppq,
+            loop_end_ppq: ctx.loop_end_ppq,
+            playing: ctx.playing,
+            looping: ctx.looping && ctx.loop_end_ppq > ctx.loop_start_ppq,
+            changed,
+        };
 
         // MIDI：`AUEventSampleTimeImmediate + 块内偏移` 就是"本块的第 N 帧"。
         if let Some(midi) = handles.midi.as_ref() {
@@ -1168,6 +1648,8 @@ impl Plugin for AuHostedPlugin {
             NonNull::new(&mut abl as *mut OutputBuffers as *mut AudioBufferList).unwrap(),
             pull,
         ));
+        self.input_ctx.sidechain = [std::ptr::null(); ENGINE_CHANNELS];
+        self.input_ctx.sidechain_frames = 0;
         if status != NO_ERR {
             // 实时线程：不能打日志，静音即可。
             for ch in audio.iter_mut() {
@@ -1182,25 +1664,6 @@ impl Plugin for AuHostedPlugin {
 
         // AUv3 界面里的改动走 `parameterTree` 的观察者，这里没有现成的推回通道，恒为空。
         self.pending.clear();
-    }
-
-    fn save_state(&self) -> Vec<u8> {
-        let shared = Arc::clone(&self.shared);
-        crate::dispatch::on_main_thread(move || save_state_here(&shared))
-            .unwrap_or_else(|_| save_state_here(&self.shared))
-    }
-
-    fn load_state(&mut self, state: &[u8]) -> Result<(), PluginError> {
-        let shared = Arc::clone(&self.shared);
-        let moved = state.to_vec();
-        match crate::dispatch::on_main_thread(move || load_state_here(&shared, &moved)) {
-            Ok(result) => result,
-            Err(_) => load_state_here(&self.shared, state),
-        }
-    }
-
-    fn take_param_changes(&mut self) -> Vec<(ParamId, f32)> {
-        std::mem::take(&mut self.pending)
     }
 }
 
@@ -1219,6 +1682,8 @@ struct OutputBuffers {
 #[derive(Clone)]
 pub struct AuEditorHandle {
     shared: Arc<Mutex<AuInstance>>,
+    params: Arc<Vec<AuParamMeta>>,
+    presets: Arc<Vec<(FactoryPreset, isize)>>,
 }
 
 impl AuEditorHandle {
@@ -1231,6 +1696,37 @@ impl AuEditorHandle {
     pub fn save_state(&self) -> Vec<u8> {
         let shared = Arc::clone(&self.shared);
         crate::dispatch::on_main_thread(move || save_state_here(&shared)).unwrap_or_default()
+    }
+
+    /// 格式化参数显示值。
+    pub fn format_param(&self, id: &ParamId, value: f32) -> Option<String> {
+        let meta = self.params.iter().find(|p| &p.id == id)?;
+        format_param_here(&self.shared, meta.address, value)
+    }
+
+    /// 枚举插件自报的出厂预设。
+    pub fn factory_presets(&self) -> Vec<FactoryPreset> {
+        self.presets.iter().map(|(p, _)| p.clone()).collect()
+    }
+
+    /// 加载出厂预设（派发到主线程调用 `setCurrentPreset:`）。
+    pub fn load_factory_preset(&self, index: usize) -> Result<(), HostError> {
+        let (_, number) = self
+            .presets
+            .get(index)
+            .ok_or_else(|| HostError::Editor(format!("预设序号 {index} 超出范围")))?;
+        let number = *number;
+        let shared = Arc::clone(&self.shared);
+        match crate::dispatch::on_main_thread(move || load_preset_here(&shared, number)) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(HostError::Editor(e)),
+            Err(_) => load_preset_here(&self.shared, number).map_err(HostError::Editor),
+        }
+    }
+
+    /// 读取所有参数当前值。
+    pub fn read_params(&self) -> BTreeMap<String, f32> {
+        read_params_here(&self.shared)
     }
 
     /// 打开 AU 的原生界面。
@@ -1578,6 +2074,7 @@ mod tests {
                         block_size: 128,
                         tempo: 120.0,
                         playing: true,
+                        ..ProcessContext::default()
                     };
                     limiter.process(&ctx, &mut [&mut left, &mut right], &[]);
                     left.iter()

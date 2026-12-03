@@ -74,6 +74,7 @@ fn isolated_load_survives_a_crashing_vst3() {
                     block_size: 512,
                     tempo: 120.0,
                     playing: true,
+                    ..ProcessContext::default()
                 };
                 let mut left = vec![0.0f32; 512];
                 let mut right = vec![0.0f32; 512];
