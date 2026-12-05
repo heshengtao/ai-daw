@@ -137,7 +137,7 @@ const SOURCE_PREFS: { id: ModelSourcePreference; labelKey: string }[] = [
   { id: "domestic", labelKey: "settings.store.sourceCn" },
 ];
 
-const APP_VERSION = "1.9.1";
+const APP_VERSION = "1.9.2";
 
 // ---- 应用扩展：索引源与 npm registry（面板里只留跳转，编辑都在这一节） ----
 const extIndexes = ref("");
