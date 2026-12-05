@@ -41,3 +41,6 @@ src-tauri/resources/ort/
 # 本地生成的音频/工程/分轨导出产物（不入库）
 /outputs/
 
+# 编曲/母带的交付物（导出的 WAV / 工程 JSON / 波形图，本地生成，不入库）。
+/exports/
+
