@@ -1516,9 +1516,18 @@ async function onPointerUp(): Promise<void> {
     const drag = eraseDrag.value;
     eraseDrag.value = null;
     if (!drag) return;
-    // 原地点击：只删指针下的那一个；拖动过：删掉框内所有片段（含滚屏外片段）。
+    // 原地点击：指针下的片段在框选集合里就删整组（和便捷模式一致），否则只删它一个；
+    // 拖动过：删掉框内所有片段（含滚屏外片段）。
     if (!drag.moved) {
-      if (drag.target) await deleteClips([drag.target]);
+      if (drag.target) {
+        const target = drag.target;
+        const refs = selection.clipRefs;
+        const batch =
+          refs.length > 1 && refs.some((r) => r.track === target.track && r.clip === target.clip);
+        await deleteClips(
+          batch ? refs.map((r) => ({ track: r.track, clip: r.clip })) : [target],
+        );
+      }
       return;
     }
     await deleteClips(clipsInMarquee());

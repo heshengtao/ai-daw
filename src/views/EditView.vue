@@ -1031,9 +1031,14 @@ async function onPointerUp(): Promise<void> {
     const drag = eraseDrag.value;
     eraseDrag.value = null;
     if (!drag) return;
-    // 原地点击：只删指针下的那个音；拖动过：删掉框内所有音符（含滚屏外音符）。
+    // 原地点击：指针下的音符在框选集合里就删整组（和便捷模式一致），否则只删它一个；
+    // 拖动过：删掉框内所有音符（含滚屏外音符）。
     if (!drag.moved) {
-      if (drag.target !== null) await deleteNotes([drag.target]);
+      if (drag.target !== null) {
+        const selected = selection.noteIndices;
+        const batch = selected.length > 1 && selected.includes(drag.target);
+        await deleteNotes(batch ? [...selected] : [drag.target]);
+      }
       return;
     }
     await deleteNotes(notesInMarquee(c));
