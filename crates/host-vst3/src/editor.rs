@@ -116,6 +116,16 @@ impl EditorHandle {
         }
     }
 
+    /// 把预设/记忆的二进制状态写入活着的插件实例。
+    pub fn load_state(&self, state: &[u8]) -> Result<(), HostError> {
+        match self {
+            EditorHandle::Vst3(handle) => handle.load_state(state),
+            EditorHandle::Clap(handle) => handle.load_state(state),
+            #[cfg(target_os = "macos")]
+            EditorHandle::Au(handle) => handle.load_state(state),
+        }
+    }
+
     /// 读取所有参数的当前值。
     pub fn read_params(&self) -> BTreeMap<String, f32> {
         match self {

@@ -1724,6 +1724,17 @@ impl AuEditorHandle {
         }
     }
 
+    /// 恢复插件二进制状态（派发到主线程调用 `fullState`）。
+    pub fn load_state(&self, state: &[u8]) -> Result<(), HostError> {
+        let shared = Arc::clone(&self.shared);
+        let bytes = state.to_vec();
+        match crate::dispatch::on_main_thread(move || load_state_here(&shared, &bytes)) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(HostError::Editor(e.to_string())),
+            Err(_) => load_state_here(&self.shared, state).map_err(|e| HostError::Editor(e.to_string())),
+        }
+    }
+
     /// 读取所有参数当前值。
     pub fn read_params(&self) -> BTreeMap<String, f32> {
         read_params_here(&self.shared)

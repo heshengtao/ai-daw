@@ -118,6 +118,27 @@ impl Vst3EditorHandle {
             .map_err(|e| crate::error::HostError::Editor(e.to_string()))
     }
 
+    /// 恢复插件二进制状态（在模块专用线程上调用 `load_state`）。
+    pub fn load_state(&self, state: &[u8]) -> Result<(), crate::error::HostError> {
+        let shared = Arc::clone(&self.inner);
+        let bytes = state.to_vec();
+        let work = move || -> Result<(), crate::error::HostError> {
+            let mut plugin = shared
+                .lock()
+                .map_err(|_| crate::error::HostError::Editor("VST3 实例锁中毒".into()))?;
+            plugin
+                .load_state(&bytes)
+                .map_err(|e| crate::error::HostError::Editor(e.to_string()))
+        };
+        match self.module.as_deref() {
+            Some(module) => {
+                crate::plugin_thread::run_on(module, crate::plugin_thread::LOAD_TIMEOUT, work)
+                    .map_err(|e| crate::error::HostError::Editor(e.to_string()))?
+            }
+            None => work(),
+        }
+    }
+
     /// 读取所有参数当前值。
     pub fn read_params(&self) -> BTreeMap<String, f32> {
         let Some(plugin) = crate::editor::lock_vst3(self, std::time::Duration::from_millis(500))

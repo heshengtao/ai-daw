@@ -60,6 +60,12 @@
 | `format_plugin_param` | `track`,`param`,`value`,`effect?` | 查询实时实例的参数显示文本（如 `"1.20 kHz"` / `"-6.0 dB"` / `"4:1"`），用于确认归一化值对应的真实工程量。 |
 | `list_factory_presets` | `track`,`effect?` | 列出第三方 VST3 / CLAP / AU 插件实例自带的出厂预设索引与名称。 |
 | `load_factory_preset` | `track`,`index`,`effect?` | 加载第三方插件的指定出厂预设，并把快照回写工程（可撤销）。 |
+| `list_preset_files` | `query?`,`plugin_id?`,`dir?`,`limit?` | 扫描本地 `.vstpreset` / `.nksf` 预设文件以及 Native Instruments 内容库（`.nki` / `.nkm` / `.nkl`）。 |
+| `load_preset_file` | `path`,`track?`,`effect_index?`,`master?` | 解析并加载 `.vstpreset` 或 `.nksf` 二进制状态块到插件实例（无界面直读）。 |
+| `open_plugin_window` / `close_plugin_window` | `track`,`effect_index?` | 打开或关闭插件原生界面窗口（关闭前自动抓回内部状态）。 |
+| `capture_plugin_window` | `track`,`effect_index?`,`path?`,`quality?`,`include_base64?` | 截取插件原生窗口为 JPEG，供视觉定位库浏览器/控件坐标。 |
+| `interact_plugin_window` | `track`,`action`,`x?`,`y?`,`delta?`,`text?`,`key?`,`file_path?`,`wait_ms?` | 发送局部坐标点击/双击/右键/滚轮、Unicode 文本、按键或 `drop_file` 拖放，并返回 `state_bytes` 变化。 |
+| `sync_plugin_state` | `track`,`effect_index?`,`wait_stable_ms?` | 轮询等待插件加载稳定后同步二进制状态回工程，再配合 `save_sound_memory` 永久缓存。 |
 | `list_synth_presets` | `category?`,`query?` | **内置合成器的 36 条出厂音色**：id / 中文名 / 分类 / 描述 / 完整参数补丁。捏音色从它开始，不用猜。 |
 | `set_track_instrument` | `track`,`plugin_id` | 挂/换乐器；`plugin_id` 可以是 id 或名字（`JC303`）。回执里会说明这件乐器是什么、建议怎么用。 |
 | `set_param` | `track`,`param`,`value` | 调**一个**乐器参数（`param` 用 `describe_plugin` 查）。 |

@@ -520,6 +520,20 @@ impl ClapEditorHandle {
             .map_err(HostError::Editor)
     }
 
+    /// 恢复插件二进制状态（在主线程调用 `PluginState::load`）。
+    pub fn load_state(&self, state: &[u8]) -> Result<(), HostError> {
+        let instance = self
+            .instance
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| HostError::Editor("CLAP 实例已释放".into()))?;
+        let shared = SharedInstance(instance);
+        let bytes = state.to_vec();
+        crate::dispatch::on_main_thread(move || load_state_here(&shared, &bytes))
+            .unwrap_or_else(|_| Err(ai_daw_plugin_api::PluginError::InvalidState("主线程已退出".into())))
+            .map_err(|e| HostError::Editor(e.to_string()))
+    }
+
     /// 读取所有参数当前值（在主线程查询 `PluginParams::get_value`）。
     pub fn read_params(&self) -> BTreeMap<String, f32> {
         let Some(instance) = self.instance.as_ref().map(Arc::clone) else {

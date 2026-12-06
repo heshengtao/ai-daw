@@ -414,6 +414,114 @@ pub(crate) struct LoadFactoryPresetArgs {
     master: bool,
 }
 
+/// `list_preset_files` 的参数。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct ListPresetFilesArgs {
+    /// 按文件名 / 分类 / 库名关键词过滤（留空返回全部）。
+    #[serde(default)]
+    query: Option<String>,
+    /// 按插件 id 或插件名关键词过滤（如 `vst3:5653544E694B386B6F6E74616B742038` / `Kontakt`）。
+    #[serde(default)]
+    plugin_id: Option<String>,
+    /// 额外扫描目录（可选）。
+    #[serde(default)]
+    dir: Option<String>,
+    /// 最多返回条数；缺省 30，上限 200。
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// `load_preset_file` 的参数。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct LoadPresetFileArgs {
+    /// `.vstpreset` 或 `.nksf` 预设文件的绝对路径。
+    path: String,
+    /// 目标轨道 id；省略时配合 `master=true` 作用于主总线效果链。
+    #[serde(default)]
+    track: Option<u64>,
+    /// 效果链序号（0 起）；省略则作用于轨道乐器。
+    #[serde(default)]
+    effect_index: Option<usize>,
+    /// 是否作用于主总线（Master）效果链；为 true 时必须同时提供 `effect_index`。
+    #[serde(default)]
+    master: bool,
+}
+
+/// `open_plugin_window` / `close_plugin_window` 的参数。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct PluginWindowArgs {
+    /// 轨道 id。
+    track: u64,
+    /// 效果链序号（0 起）；省略则作用于轨道乐器。
+    #[serde(default)]
+    effect_index: Option<usize>,
+}
+
+/// `capture_plugin_window` 的参数。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct CapturePluginWindowArgs {
+    /// 轨道 id。
+    track: u64,
+    /// 效果链序号（0 起）；省略则作用于轨道乐器。
+    #[serde(default)]
+    effect_index: Option<usize>,
+    /// 保存 JPEG 的路径（省略则写到应用数据目录 `plugin-captures/` 下）。
+    #[serde(default)]
+    path: Option<String>,
+    /// JPEG 质量（30..=98，缺省 82）。
+    #[serde(default)]
+    quality: Option<u8>,
+    /// 是否在返回 JSON 里附加 `base64`（缺省 false，建议直接用返回的文件 `path` 看图）。
+    #[serde(default)]
+    include_base64: bool,
+}
+
+/// `interact_plugin_window` 的参数。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct InteractPluginWindowArgs {
+    /// 轨道 id。
+    track: u64,
+    /// 效果链序号（0 起）；省略则作用于轨道乐器。
+    #[serde(default)]
+    effect_index: Option<usize>,
+    /// 动作：`click` / `double_click` / `right_click` / `move` / `wheel` / `text` / `key` / `drop_file`。
+    action: String,
+    /// 相对插件窗口左上角的 X 像素坐标。
+    #[serde(default)]
+    x: Option<i32>,
+    /// 相对插件窗口左上角的 Y 像素坐标。
+    #[serde(default)]
+    y: Option<i32>,
+    /// 滚轮增量（正=向上，负=向下，常见 `-120` / `120`）。
+    #[serde(default)]
+    delta: Option<i32>,
+    /// `text` 动作要输入的文本。
+    #[serde(default)]
+    text: Option<String>,
+    /// `key` 动作要发送的按键或组合键（如 `enter` / `escape` / `down` / `ctrl+a`）。
+    #[serde(default)]
+    key: Option<String>,
+    /// `drop_file` 动作要拖入的文件路径。
+    #[serde(default)]
+    file_path: Option<String>,
+    /// 动作后等待插件响应的毫秒数（缺省 250，上限 10000）。
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
+/// `sync_plugin_state` 的参数。
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct SyncPluginStateArgs {
+    /// 轨道 id。
+    track: u64,
+    /// 效果链序号（0 起）；省略则作用于轨道乐器。
+    #[serde(default)]
+    effect_index: Option<usize>,
+    /// 轮询等待插件内部加载（如 Kontakt 加载采样）稳定下来的最长毫秒数（缺省 0，上限 15000）。
+    #[serde(default)]
+    wait_stable_ms: Option<u64>,
+}
+
 /// `add_effect` / `remove_effect` 的参数。
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct EffectArgs {
@@ -3493,6 +3601,216 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
         }))
     }
 
+    /// 扫描本地第三方预设文件（`.vstpreset` / `.nksf`）以及 Native Instruments 音色库（`.nki` / `.nkm` / `.nkl`）。
+    pub(crate) fn list_preset_files(args: ListPresetFilesArgs) -> Result<String, String> {
+        let limit = args.limit.unwrap_or(30).clamp(1, 200);
+        let items = crate::preset_files::scan_preset_files(
+            args.query.as_deref(),
+            args.plugin_id.as_deref(),
+            args.dir.as_deref(),
+            limit,
+        );
+        json_s(&serde_json::json!({
+            "count": items.len(),
+            "items": items,
+            "hint": "format 为 vstpreset / nksf 可直接用 load_preset_file 无界面加载；nki / nkm / nkl 请用 open_plugin_window + capture_plugin_window + interact_plugin_window 加载后用 sync_plugin_state + save_sound_memory 永久缓存。",
+        }))
+    }
+
+    /// 从 `.vstpreset` 或 `.nksf` 文件加载二进制状态到指定插件槽位，并落盘进工程。
+    pub(crate) fn load_preset_file(
+        app: &AppHandle,
+        args: LoadPresetFileArgs,
+    ) -> Result<String, String> {
+        if !args.master && args.track.is_none() {
+            return Err("请提供 track（或设 master=true 配合 effect_index）".into());
+        }
+        if args.master && args.effect_index.is_none() {
+            return Err("作用于主总线（master=true）时必须提供 effect_index".into());
+        }
+
+        let path = std::path::Path::new(args.path.trim());
+        let parsed = crate::preset_files::parse_preset_file(path)?;
+
+        let state = app.state::<Arc<AppState>>();
+        let project = snapshot(app);
+        let plugin_id = if args.master {
+            let idx = args.effect_index.unwrap();
+            project
+                .master_effects
+                .get(idx)
+                .map(|fx| fx.plugin_id.clone())
+                .ok_or_else(|| format!("主总线效果链序号 {idx} 越界"))?
+        } else {
+            let tid = args.track.unwrap();
+            let t = track_or_err(&project, tid)?;
+            match args.effect_index {
+                Some(idx) => t
+                    .effects
+                    .get(idx)
+                    .map(|fx| fx.plugin_id.clone())
+                    .ok_or_else(|| format!("轨道 {tid} 效果链序号 {idx} 越界"))?,
+                None => t
+                    .instrument
+                    .as_ref()
+                    .map(|i| i.plugin_id.clone())
+                    .ok_or_else(|| format!("轨道 {tid} 没有挂载乐器"))?,
+            }
+        };
+
+        if let Some(expected_cls) = &parsed.class_id {
+            if let Some(actual_cls) = plugin_id.strip_prefix("vst3:") {
+                if !expected_cls.eq_ignore_ascii_case(actual_cls) {
+                    return Err(format!(
+                        "预设文件属于 VST3 ClassID {expected_cls}，与当前槽位插件 {plugin_id} 不匹配"
+                    ));
+                }
+            }
+        }
+
+        let live_handle = if !args.master {
+            let tid = args.track.unwrap();
+            let slot = match args.effect_index {
+                Some(idx) => ai_daw_engine::registry::PluginSlot::Effect(idx),
+                None => ai_daw_engine::registry::PluginSlot::Instrument,
+            };
+            state
+                .editor_handles
+                .lock()
+                .unwrap()
+                .get(&(tid, slot))
+                .filter(|s| s.plugin_id == plugin_id)
+                .map(|s| s.handle.clone())
+        } else {
+            None
+        };
+
+        let saved_state = if let Some(handle) = live_handle {
+            handle
+                .load_state(&parsed.component_state)
+                .map_err(|e| e.to_string())?;
+            let bytes = handle.save_state();
+            if bytes.is_empty() {
+                parsed.component_state.clone()
+            } else {
+                bytes
+            }
+        } else {
+            let catalog = state.catalog_snapshot();
+            let entry = catalog
+                .iter()
+                .find(|e| e.id == plugin_id)
+                .ok_or_else(|| format!("未知或未安装插件：{plugin_id}"))?
+                .clone();
+            let comp = parsed.component_state.clone();
+            ai_daw_host_vst3::inspect_catalog_plugin(&entry, move |plugin| {
+                plugin.load_state(&comp).map_err(|e| e.to_string())?;
+                let bytes = plugin.save_state();
+                Ok::<_, String>(if bytes.is_empty() { comp } else { bytes })
+            })
+            .map_err(|e| e.to_string())??
+        };
+
+        let reload_needed = {
+            let mut engine = state.engine.lock().unwrap();
+            let mut reload = false;
+            if args.master {
+                let idx = args.effect_index.unwrap();
+                engine.set_master_effect_state(idx, saved_state.clone());
+                engine.clear_plugin_params(None, Some(idx), true);
+                reload = true;
+            } else {
+                let tid = TrackId(args.track.unwrap());
+                match args.effect_index {
+                    Some(idx) => {
+                        engine.set_effect_state(tid, idx, saved_state.clone());
+                        engine.clear_plugin_params(Some(tid), Some(idx), false);
+                    }
+                    None => {
+                        engine.set_instrument_state(tid, &plugin_id, saved_state.clone());
+                        engine.clear_plugin_params(Some(tid), None, false);
+                    }
+                }
+            }
+            reload
+        };
+        if reload_needed {
+            let updated = snapshot(app);
+            state.audio.load(&updated);
+        }
+
+        json_s(&serde_json::json!({
+            "plugin_id": plugin_id,
+            "path": args.path,
+            "format": parsed.format,
+            "state_bytes": saved_state.len(),
+        }))
+    }
+
+    pub(crate) fn open_plugin_window(
+        app: &AppHandle,
+        args: PluginWindowArgs,
+    ) -> Result<String, String> {
+        let val = crate::plugin_window_mcp::open_plugin_window(app, args.track, args.effect_index)?;
+        json_s(&val)
+    }
+
+    pub(crate) fn close_plugin_window(
+        app: &AppHandle,
+        args: PluginWindowArgs,
+    ) -> Result<String, String> {
+        let val = crate::plugin_window_mcp::close_plugin_window(app, args.track, args.effect_index)?;
+        json_s(&val)
+    }
+
+    pub(crate) fn capture_plugin_window(
+        app: &AppHandle,
+        args: CapturePluginWindowArgs,
+    ) -> Result<String, String> {
+        let val = crate::plugin_window_mcp::capture_plugin_window(
+            app,
+            args.track,
+            args.effect_index,
+            args.path.as_deref(),
+            args.quality,
+            args.include_base64,
+        )?;
+        json_s(&val)
+    }
+
+    pub(crate) fn interact_plugin_window(
+        app: &AppHandle,
+        args: InteractPluginWindowArgs,
+    ) -> Result<String, String> {
+        let val = crate::plugin_window_mcp::interact_plugin_window(
+            app,
+            args.track,
+            args.effect_index,
+            &args.action,
+            args.x,
+            args.y,
+            args.delta,
+            args.text.as_deref(),
+            args.key.as_deref(),
+            args.file_path.as_deref(),
+            args.wait_ms,
+        )?;
+        json_s(&val)
+    }
+
+    pub(crate) fn sync_plugin_state(
+        app: &AppHandle,
+        args: SyncPluginStateArgs,
+    ) -> Result<String, String> {
+        let val = crate::plugin_window_mcp::sync_plugin_state(
+            app,
+            args.track,
+            args.effect_index,
+            args.wait_stable_ms,
+        )?;
+        json_s(&val)
+    }
+
     /// 这个插件的用户预设（跨工程，存在 `presets.json`）：名字 + 参数快照。
     ///
     /// 预设的 `params` 就是「这条音色怎么调」，模型可以原样喂给 `set_params` 复用；
@@ -6515,7 +6833,7 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
         json_s(&summary)
     }
 
-    /// 按语义名找音色：优先项目内收录的规则，再搜真实插件目录。
+    /// 按语义名找音色：优先命中已缓存音色记忆（含 Kontakt 等大采样器快照）、再查规则与本机插件目录，并附带本地预设文件候选。
     pub(crate) fn find_instrument(
         app: &AppHandle,
         args: FindInstrumentArgs,
@@ -6530,17 +6848,104 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
                 ))
             }
         };
-        let catalog = app.state::<Arc<AppState>>().catalog_snapshot();
-        let matches = cue_sheet::suggestions(
-            &args.query,
-            kind,
-            args.limit.unwrap_or(8).clamp(1, 50),
-            &catalog,
+        let state = app.state::<Arc<AppState>>();
+        let catalog = state.catalog_snapshot();
+        let limit = args.limit.unwrap_or(8).clamp(1, 50);
+        let mut matches = cue_sheet::suggestions(&args.query, kind, limit, &catalog);
+
+        // 将已保存的非人声音色记忆纳入检索（优先于内置近似音色）。
+        let terms: Vec<String> = args
+            .query
+            .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let memories = state.sound_memories.lock().unwrap().summaries();
+        let mut memory_hits: Vec<(u32, serde_json::Value)> = memories
+            .into_iter()
+            .filter(|m| m.voice.is_none())
+            .filter(|m| match kind {
+                Some(PluginKind::Instrument) => m.instrument_plugin_id.is_some(),
+                Some(PluginKind::Effect) => !m.effect_plugin_ids.is_empty(),
+                None => true,
+            })
+            .filter_map(|m| {
+                let name_low = m.name.to_ascii_lowercase();
+                let desc_low = m.description.to_ascii_lowercase();
+                let role_low = m.role.as_deref().unwrap_or("").to_ascii_lowercase();
+                let tags_low: Vec<String> =
+                    m.tags.iter().map(|t| t.to_ascii_lowercase()).collect();
+                let inst_low = m
+                    .instrument_plugin_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+
+                let score = if terms.is_empty() {
+                    95u32
+                } else {
+                    let mut s = 0u32;
+                    for term in &terms {
+                        if name_low == *term {
+                            s += 60;
+                        } else if name_low.contains(term.as_str()) {
+                            s += 40;
+                        } else if tags_low.iter().any(|t| t.contains(term.as_str())) {
+                            s += 32;
+                        } else if desc_low.contains(term.as_str())
+                            || role_low.contains(term.as_str())
+                            || inst_low.contains(term.as_str())
+                        {
+                            s += 20;
+                        } else {
+                            return None;
+                        }
+                    }
+                    90 + s.min(30)
+                };
+
+                Some((
+                    score,
+                    serde_json::json!({
+                        "source": "sound_memory",
+                        "memory_id": m.id,
+                        "name": m.name,
+                        "plugin_id": m.instrument_plugin_id,
+                        "effect_plugin_ids": m.effect_plugin_ids,
+                        "role": m.role,
+                        "tags": m.tags,
+                        "score": score,
+                        "why": format!("已缓存的音色记忆（{}）：可直接 apply_sound_memory(id=\"{}\", track=...) 零界面秒级加载", m.description, m.id),
+                    }),
+                ))
+            })
+            .collect();
+        memory_hits.sort_by(|a, b| b.0.cmp(&a.0));
+        let sound_memories: Vec<serde_json::Value> =
+            memory_hits.into_iter().take(limit).map(|(_, v)| v).collect();
+
+        // 同步检索本地预设文件（.vstpreset / .nksf / .nki 等）。
+        let preset_files = crate::preset_files::scan_preset_files(
+            (!args.query.trim().is_empty()).then_some(args.query.as_str()),
+            None,
+            None,
+            5,
         );
+
+        let mut match_values: Vec<serde_json::Value> = sound_memories.clone();
+        for m in matches.drain(..) {
+            if let Ok(v) = serde_json::to_value(m) {
+                match_values.push(v);
+            }
+        }
+        match_values.truncate(limit);
+
         json_s(&serde_json::json!({
             "query": args.query,
-            "matches": matches,
-            "hint": "先用 preview_synth 试听候选，再用 set_track_instrument + set_params 落地；外部插件请先 list_plugins 确认已安装。",
+            "matches": match_values,
+            "sound_memories": sound_memories,
+            "preset_files": preset_files,
+            "hint": "优先使用命中的 sound_memory（apply_sound_memory）或可直读预设文件（load_preset_file）；只有 .nki/.nkm 等采样库时，挂上插件并用 open_plugin_window + capture_plugin_window + interact_plugin_window 加载后 save_sound_memory 永久缓存。",
         }))
     }
 
@@ -8014,6 +8419,13 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             tool_def!("format_plugin_param", "把插件某个参数值格式化成人话显示（如 `440.00 Hz` / `-6.0 dB` / `Sine`），避免凭空猜归一化旋钮对应多少物理量。", FormatPluginParamArgs),
             tool_def!("list_factory_presets", "列出插件（第三方 VST3/CLAP/AU 或内置合成器）的**出厂预设**目录（index / unit_id / name），支持按关键词过滤。", ListFactoryPresetsArgs),
             tool_def!("load_factory_preset", "按 `index` 加载第三方插件自报的出厂预设，作用于轨道乐器、轨道效果器或主总线（`master=true`）效果器，并把预设状态保存进工程。", LoadFactoryPresetArgs),
+            tool_def!("list_preset_files", "扫描本地第三方预设文件（`.vstpreset` / `.nksf`）及 Native Instruments 音色库文件（`.nki` / `.nkm` / `.nkl`），支持按插件 id 与关键词过滤。", ListPresetFilesArgs),
+            tool_def!("load_preset_file", "解析并加载 `.vstpreset` 或 `.nksf` 预设文件的二进制状态到指定轨道乐器、效果器或主总线效果器（无界面直读）。", LoadPresetFileArgs),
+            tool_def!("open_plugin_window", "打开轨道乐器或效果器的插件原生界面窗口，返回窗口屏幕矩形与当前 `state_bytes`。", PluginWindowArgs),
+            tool_def!("close_plugin_window", "关闭插件原生界面窗口，关闭前自动把插件内部最新状态抢救回工程。", PluginWindowArgs),
+            tool_def!("capture_plugin_window", "截取已打开的插件原生窗口保存为 JPEG 图像，供视觉查看库浏览器或控件坐标。", CapturePluginWindowArgs),
+            tool_def!("interact_plugin_window", "向插件原生窗口发送局部坐标鼠标点击/双击/右键/滚轮、Unicode 文本、按键或 `drop_file` 拖放，并返回操作前后 `state_bytes` 变化。", InteractPluginWindowArgs),
+            tool_def!("sync_plugin_state", "轮询等待插件加载稳定并把最新二进制状态同步到工程（之后可调用 `save_sound_memory` 永久缓存）。", SyncPluginStateArgs),
             tool_def!("list_synth_presets", "列出内置合成器的**出厂音色**（36 条，9 类）：id / 中文名 / 分类 / 一句话描述 / 完整参数补丁。捏音色时先看这里，用 preview_synth 试听，再用 set_params(track, params, reset=true) 落地。", ListSynthPresetsArgs),
             tool_def!("search_plugin_store", "搜索**可下载**的插件（插件管理器的注册表，不是本机已装目录）。与 find_instrument 同一套语义查询（中英文都行），返回 slug / 名称 / 作者 / 介绍 / 是否已装 / 可用格式 / 体积 / 匹配理由，并附一组**不下载也能用**的替代方案（alternatives）。**只读，不下载**——查到后先把选项和替代方案告诉用户，问要不要装；不要自行安装。", SearchPluginStoreArgs),
             tool_def!("install_plugin", "**高风险**：从注册表下载并解压安装一个插件（会真的联网下载可执行代码）。**只有用户在当前对话中明确同意后才能调用**，且必须传 `confirm=true`；否则调用会被拒绝。不确定 slug 时先用 search_plugin_store。", InstallPluginArgs),
@@ -8210,6 +8622,13 @@ pitch_range 是建议写作音域（MIDI 音高）；mono=true 是单音乐器�
             "format_plugin_param" => format_plugin_param(app, parse_args(args)?),
             "list_factory_presets" => list_factory_presets(app, parse_args(args)?),
             "load_factory_preset" => load_factory_preset(app, actor, parse_args(args)?),
+            "list_preset_files" => list_preset_files(parse_args(args)?),
+            "load_preset_file" => load_preset_file(app, parse_args(args)?),
+            "open_plugin_window" => open_plugin_window(app, parse_args(args)?),
+            "close_plugin_window" => close_plugin_window(app, parse_args(args)?),
+            "capture_plugin_window" => capture_plugin_window(app, parse_args(args)?),
+            "interact_plugin_window" => interact_plugin_window(app, parse_args(args)?),
+            "sync_plugin_state" => sync_plugin_state(app, parse_args(args)?),
             "list_synth_presets" => list_synth_presets(parse_args(args)?),
             "find_instrument" => find_instrument(app, parse_args(args)?),
             "search_plugin_store" => search_plugin_store(app, parse_args(args)?),
@@ -8571,6 +8990,109 @@ impl DawMcpServer {
         .await
         .map_err(|e| fail(e.to_string()))?
         .map_err(fail)
+    }
+
+    #[tool(
+        description = "扫描本地第三方预设文件（`.vstpreset` / `.nksf`）及 Native Instruments 音色库文件（`.nki` / `.nkm` / `.nkl`），支持按插件 id 与关键词过滤。",
+        annotations(title = "扫描本地预设与音色库文件", read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_preset_files(
+        &self,
+        Parameters(args): Parameters<ListPresetFilesArgs>,
+    ) -> Result<String, ErrorData> {
+        crate::tauri_api::async_runtime::spawn_blocking(move || tools::list_preset_files(args))
+            .await
+            .map_err(|e| fail(e.to_string()))?
+            .map_err(fail)
+    }
+
+    #[tool(
+        description = "解析并加载 `.vstpreset` 或 `.nksf` 预设文件的二进制状态到指定轨道乐器、效果器或主总线效果器（无界面直读）。"
+    )]
+    async fn load_preset_file(
+        &self,
+        Parameters(args): Parameters<LoadPresetFileArgs>,
+    ) -> Result<String, ErrorData> {
+        let app = self.app.clone();
+        crate::tauri_api::async_runtime::spawn_blocking(move || tools::load_preset_file(&app, args))
+            .await
+            .map_err(|e| fail(e.to_string()))?
+            .map_err(fail)
+    }
+
+    #[tool(
+        description = "打开轨道乐器或效果器的插件原生界面窗口，返回窗口屏幕矩形与当前 `state_bytes`。"
+    )]
+    async fn open_plugin_window(
+        &self,
+        Parameters(args): Parameters<PluginWindowArgs>,
+    ) -> Result<String, ErrorData> {
+        let app = self.app.clone();
+        crate::tauri_api::async_runtime::spawn_blocking(move || tools::open_plugin_window(&app, args))
+            .await
+            .map_err(|e| fail(e.to_string()))?
+            .map_err(fail)
+    }
+
+    #[tool(
+        description = "关闭插件原生界面窗口，关闭前自动把插件内部最新状态抢救回工程。"
+    )]
+    async fn close_plugin_window(
+        &self,
+        Parameters(args): Parameters<PluginWindowArgs>,
+    ) -> Result<String, ErrorData> {
+        let app = self.app.clone();
+        crate::tauri_api::async_runtime::spawn_blocking(move || tools::close_plugin_window(&app, args))
+            .await
+            .map_err(|e| fail(e.to_string()))?
+            .map_err(fail)
+    }
+
+    #[tool(
+        description = "截取已打开的插件原生窗口保存为 JPEG 图像，供视觉查看库浏览器或控件坐标。",
+        annotations(title = "截取插件原生窗口", read_only_hint = true, open_world_hint = false)
+    )]
+    async fn capture_plugin_window(
+        &self,
+        Parameters(args): Parameters<CapturePluginWindowArgs>,
+    ) -> Result<String, ErrorData> {
+        let app = self.app.clone();
+        crate::tauri_api::async_runtime::spawn_blocking(move || {
+            tools::capture_plugin_window(&app, args)
+        })
+        .await
+        .map_err(|e| fail(e.to_string()))?
+        .map_err(fail)
+    }
+
+    #[tool(
+        description = "向插件原生窗口发送局部坐标鼠标点击/双击/右键/滚轮、Unicode 文本、按键或 `drop_file` 拖放，并返回操作前后 `state_bytes` 变化。"
+    )]
+    async fn interact_plugin_window(
+        &self,
+        Parameters(args): Parameters<InteractPluginWindowArgs>,
+    ) -> Result<String, ErrorData> {
+        let app = self.app.clone();
+        crate::tauri_api::async_runtime::spawn_blocking(move || {
+            tools::interact_plugin_window(&app, args)
+        })
+        .await
+        .map_err(|e| fail(e.to_string()))?
+        .map_err(fail)
+    }
+
+    #[tool(
+        description = "轮询等待插件加载稳定并把最新二进制状态同步到工程（之后可调用 `save_sound_memory` 永久缓存）。"
+    )]
+    async fn sync_plugin_state(
+        &self,
+        Parameters(args): Parameters<SyncPluginStateArgs>,
+    ) -> Result<String, ErrorData> {
+        let app = self.app.clone();
+        crate::tauri_api::async_runtime::spawn_blocking(move || tools::sync_plugin_state(&app, args))
+            .await
+            .map_err(|e| fail(e.to_string()))?
+            .map_err(fail)
     }
 
     #[tool(
@@ -10698,6 +11220,13 @@ mod tests {
             "format_plugin_param",
             "list_factory_presets",
             "load_factory_preset",
+            "list_preset_files",
+            "load_preset_file",
+            "open_plugin_window",
+            "close_plugin_window",
+            "capture_plugin_window",
+            "interact_plugin_window",
+            "sync_plugin_state",
             "list_synth_presets",
             "find_instrument",
             "search_plugin_store",
