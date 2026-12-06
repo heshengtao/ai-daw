@@ -765,6 +765,7 @@ const ja: Record<string, string> = {
   "shortcuts.undo": "元に戻す",
   "shortcuts.redo": "やり直す",
   "shortcuts.delete": "選択範囲を削除",
+  "shortcuts.selectAll": "すべてのノート / クリップを選択",
   "shortcuts.copy": "クリップをコピー",
   "shortcuts.paste": "クリップを貼り付け",
   "shortcuts.save": "プロジェクトを保存",

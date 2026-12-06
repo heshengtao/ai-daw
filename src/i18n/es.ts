@@ -765,6 +765,7 @@ const es: Record<string, string> = {
   "shortcuts.undo": "Deshacer",
   "shortcuts.redo": "Rehacer",
   "shortcuts.delete": "Eliminar la selección",
+  "shortcuts.selectAll": "Seleccionar todas las notas / clips",
   "shortcuts.copy": "Copiar clip",
   "shortcuts.paste": "Pegar clip",
   "shortcuts.save": "Guardar proyecto",

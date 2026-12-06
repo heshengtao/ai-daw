@@ -41,6 +41,7 @@ const groups = computed<Group[]>(() => [
       { keys: [mod, "Z"], labelKey: "shortcuts.undo" },
       { keys: [mod, shift, "Z"], labelKey: "shortcuts.redo" },
       { keys: ["Delete"], labelKey: "shortcuts.delete" },
+      { keys: [mod, "A"], labelKey: "shortcuts.selectAll" },
       { keys: [mod, "C"], labelKey: "shortcuts.copy" },
       { keys: [mod, "V"], labelKey: "shortcuts.paste" },
     ],

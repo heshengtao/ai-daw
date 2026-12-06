@@ -765,6 +765,7 @@ const zhTW: Record<string, string> = {
   "shortcuts.undo": "復原",
   "shortcuts.redo": "重做",
   "shortcuts.delete": "刪除所選",
+  "shortcuts.selectAll": "全選音符 / 片段",
   "shortcuts.copy": "複製片段",
   "shortcuts.paste": "貼上片段",
   "shortcuts.save": "儲存專案",

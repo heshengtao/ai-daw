@@ -54,7 +54,7 @@ import TimelineRuler from "@/components/workspace/TimelineRuler.vue";
 import ContextMenu from "@/components/common/ContextMenu.vue";
 import type { ContextMenuItem } from "@/components/common/contextMenu";
 import { capturePointer } from "@/utils/pointer";
-import { shouldDeferToBrowser } from "@/utils/editable";
+import { isEditableTarget, shouldDeferToBrowser } from "@/utils/editable";
 import { isMacOS } from "@/utils/platform";
 import { automationTargetsFor, curateTargets, defaultBoundKeys } from "@/utils/automation";
 import { auditionNote } from "@/api/tauri";
@@ -244,6 +244,7 @@ interface MoveDrag {
   originPitch: number;
   /** 拖动前的快照：片段内序号 + 原音符。 */
   base: { index: number; note: Note }[];
+  baseMap: Map<number, Note>;
   deltaBeat: number;
   deltaPitch: number;
   moved: boolean;
@@ -254,7 +255,11 @@ const mode = ref<DragMode | null>(null);
 const create = reactive({ pitch: 60, from: 0, to: 0 });
 const moveDrag = ref<MoveDrag | null>(null);
 const resizeDrag = ref<{ index: number; originBeat: number; base: number; next: number; moved: boolean } | null>(null);
-const marquee = reactive({ x1: 0, y1: 0, x2: 0, y2: 0 });
+/** 框选矩形（`rollEl` 内容区坐标，支持边缘自动滚屏与屏外音符命中）。 */
+const marquee = reactive({ anchorX: 0, anchorY: 0, curX: 0, curY: 0 });
+const pointerClient = { x: 0, y: 0 };
+let autoScrollRaf: number | null = null;
+let arrowAuditionTimer: number | null = null;
 
 /**
  * 橡皮拖动：按下时的位置 / 是否真的拖动过 / 命中项。
@@ -267,11 +272,16 @@ const ERASE_DRAG_PX = 4;
 /** 开始一次橡皮框选（`target` = 按下的音符序号；空白处为 null）。 */
 function startErase(e: PointerEvent, target: number | null): void {
   e.preventDefault();
+  document.getSelection()?.removeAllRanges();
   if (rollEl.value) capturePointer(rollEl.value, e.pointerId);
   eraseDrag.value = { x: e.clientX, y: e.clientY, moved: false, target };
-  marquee.x1 = marquee.x2 = e.clientX;
-  marquee.y1 = marquee.y2 = e.clientY;
+  const pt = contentPointOf(e.clientX, e.clientY);
+  marquee.anchorX = marquee.curX = pt.x;
+  marquee.anchorY = marquee.curY = pt.y;
+  pointerClient.x = e.clientX;
+  pointerClient.y = e.clientY;
   mode.value = "erase";
+  ensureAutoScroll();
 }
 
 const scroller = ref<HTMLElement | null>(null);
@@ -291,6 +301,17 @@ function reportViewportWidth(): void {
   if (el) timeline.setViewportWidth(el.offsetWidth);
 }
 
+/** 客户端坐标 → 卷帘内容区坐标（夹紧到内容宽高内）。 */
+function contentPointOf(clientX: number, clientY: number): { x: number; y: number } {
+  const el = rollEl.value;
+  if (!el) return { x: 0, y: 0 };
+  const rect = el.getBoundingClientRect();
+  return {
+    x: Math.min(el.scrollWidth, Math.max(0, clientX - rect.left)),
+    y: Math.min(el.scrollHeight, Math.max(0, clientY - rect.top)),
+  };
+}
+
 /** 指针位置 → (绝对拍, 音高)；`rel` 是相对片段起点的拍。 */
 function pointAt(clientX: number, clientY: number): { beat: number; pitch: number; rel: number } {
   const el = rollEl.value;
@@ -303,19 +324,30 @@ function pointAt(clientX: number, clientY: number): { beat: number; pitch: numbe
 }
 
 const marqueeStyle = computed(() => ({
-  left: `${Math.min(marquee.x1, marquee.x2)}px`,
-  top: `${Math.min(marquee.y1, marquee.y2)}px`,
-  width: `${Math.abs(marquee.x2 - marquee.x1)}px`,
-  height: `${Math.abs(marquee.y2 - marquee.y1)}px`,
+  left: `${Math.min(marquee.anchorX, marquee.curX)}px`,
+  top: `${Math.min(marquee.anchorY, marquee.curY)}px`,
+  width: `${Math.abs(marquee.curX - marquee.anchorX)}px`,
+  height: `${Math.abs(marquee.curY - marquee.anchorY)}px`,
 }));
 
-function intersects(el: Element): boolean {
-  const r = el.getBoundingClientRect();
-  const left = Math.min(marquee.x1, marquee.x2);
-  const right = Math.max(marquee.x1, marquee.x2);
-  const top = Math.min(marquee.y1, marquee.y2);
-  const bottom = Math.max(marquee.y1, marquee.y2);
-  return !(r.right < left || r.left > right || r.bottom < top || r.top > bottom);
+/** 返回当前框选矩形覆盖到的音符下标（基于内容区坐标，包含屏外音符）。 */
+function notesInMarquee(c: NonNullable<typeof clip.value>): number[] {
+  const boxLeft = Math.min(marquee.anchorX, marquee.curX);
+  const boxRight = Math.max(marquee.anchorX, marquee.curX);
+  const boxTop = Math.min(marquee.anchorY, marquee.curY);
+  const boxBottom = Math.max(marquee.anchorY, marquee.curY);
+  const out: number[] = [];
+  for (let i = 0; i < c.notes.length; i += 1) {
+    const n = c.notes[i]!;
+    const nLeft = (clipStart.value + n.start) * timeline.zoom;
+    const nRight = nLeft + Math.max(8, n.duration * timeline.zoom);
+    const nTop = (HIGH - n.pitch) * ROW_H + 1;
+    const nBottom = nTop + ROW_H - 2;
+    if (!(nRight < boxLeft || nLeft > boxRight || nBottom < boxTop || nTop > boxBottom)) {
+      out.push(i);
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -324,16 +356,14 @@ function intersects(el: Element): boolean {
 
 /** 渲染用：拖动中的音符使用预览值。 */
 function noteOf(index: number, original: Note): Note {
-  const d = moveDrag.value;
-  if (d) {
-    const item = d.base.find((b) => b.index === index);
-    if (item) {
-      return {
-        ...item.note,
-        start: Math.max(0, item.note.start + d.deltaBeat),
-        pitch: Math.min(127, Math.max(0, item.note.pitch + d.deltaPitch)),
-      };
-    }
+  const item = moveDrag.value?.baseMap.get(index);
+  if (item) {
+    const d = moveDrag.value!;
+    return {
+      ...item,
+      start: Math.max(0, item.start + d.deltaBeat),
+      pitch: Math.min(127, Math.max(0, item.pitch + d.deltaPitch)),
+    };
   }
   const r = resizeDrag.value;
   if (r && r.index === index) return { ...original, duration: r.next };
@@ -542,6 +572,8 @@ function onNotePointerDown(e: PointerEvent, index: number): void {
     selection.selectNote(index);
   }
 
+  e.preventDefault();
+  document.getSelection()?.removeAllRanges();
   capturePointer(e.currentTarget, e.pointerId);
   const p = pointAt(e.clientX, e.clientY);
   const indices = selection.noteIndices.length > 0 ? selection.noteIndices : [index];
@@ -551,18 +583,29 @@ function onNotePointerDown(e: PointerEvent, index: number): void {
     .map((i) => (i >= 0 && i < c.notes.length ? { index: i, note: { ...c.notes[i] } } : null))
     .filter((x): x is { index: number; note: Note } => x !== null);
 
-  moveDrag.value = { originBeat: p.beat, originPitch: p.pitch, base, deltaBeat: 0, deltaPitch: 0, moved: false };
+  const baseMap = new Map(base.map((b) => [b.index, b.note]));
+  moveDrag.value = { originBeat: p.beat, originPitch: p.pitch, base, baseMap, deltaBeat: 0, deltaPitch: 0, moved: false };
+  pointerClient.x = e.clientX;
+  pointerClient.y = e.clientY;
   mode.value = "move";
+  ensureAutoScroll();
 }
 
 function onResizePointerDown(e: PointerEvent, index: number, note: Note): void {
   if (e.button !== 0 || layout.tool === "lyric") return;
   e.stopPropagation();
+  e.preventDefault();
+  document.getSelection()?.removeAllRanges();
   selection.selectNote(index);
+  e.preventDefault();
+  document.getSelection()?.removeAllRanges();
   capturePointer(e.currentTarget, e.pointerId);
   const p = pointAt(e.clientX, e.clientY);
   resizeDrag.value = { index, originBeat: p.beat, base: note.duration, next: note.duration, moved: false };
+  pointerClient.x = e.clientX;
+  pointerClient.y = e.clientY;
   mode.value = "resize";
+  ensureAutoScroll();
 }
 
 /** 卷帘空白处按下：右键在框选模式 = 框选删除；Shift/Alt 或「框选模式」→ 框选；否则左键拖拽创建音符。 */
@@ -594,20 +637,31 @@ function onRollPointerDown(e: PointerEvent): void {
   // 顶栏的鼠标模式决定左键的默认含义；Shift/Alt 随时可以临时切到框选。
   const wantsMarquee = e.shiftKey || e.altKey || layout.tool === "marquee";
   if (wantsMarquee) {
+    e.preventDefault();
+    document.getSelection()?.removeAllRanges();
     capturePointer(e.currentTarget, e.pointerId);
+    const pt = contentPointOf(e.clientX, e.clientY);
     mode.value = "marquee";
-    marquee.x1 = marquee.x2 = e.clientX;
-    marquee.y1 = marquee.y2 = e.clientY;
+    marquee.anchorX = marquee.curX = pt.x;
+    marquee.anchorY = marquee.curY = pt.y;
+    pointerClient.x = e.clientX;
+    pointerClient.y = e.clientY;
+    ensureAutoScroll();
     return;
   }
 
+  e.preventDefault();
+  document.getSelection()?.removeAllRanges();
   capturePointer(e.currentTarget, e.pointerId);
   const p = pointAt(e.clientX, e.clientY);
   selection.clearNotes();
   create.pitch = p.pitch;
   create.from = p.rel;
   create.to = p.rel;
+  pointerClient.x = e.clientX;
+  pointerClient.y = e.clientY;
   mode.value = "create";
+  ensureAutoScroll();
   // 落笔就响：画音符的人要立刻听到这个音高。
   audition(p.pitch);
 }
@@ -762,10 +816,19 @@ function clampPitch(pitch: number): number {
 // 指针移动
 // ---------------------------------------------------------------------------
 
-function onPointerMove(e: PointerEvent): void {
+const AUTO_SCROLL_EDGE_X = 56;
+const AUTO_SCROLL_EDGE_Y = 40;
+
+function edgeScrollStep(coord: number, min: number, max: number, edge: number): number {
+  if (coord > max - edge) return Math.min(36, Math.max(4, (coord - (max - edge)) * 0.4));
+  if (coord < min + edge) return -Math.min(36, Math.max(4, (min + edge - coord) * 0.4));
+  return 0;
+}
+
+function updateDragAt(clientX: number, clientY: number): void {
   switch (mode.value) {
     case "create": {
-      const p = pointAt(e.clientX, e.clientY);
+      const p = pointAt(clientX, clientY);
       create.to = p.rel;
       // 划到哪一行就试听哪一行——「画出音符的瞬间也该听到音高」。
       if (p.pitch !== create.pitch) audition(p.pitch);
@@ -774,19 +837,20 @@ function onPointerMove(e: PointerEvent): void {
     case "move": {
       const d = moveDrag.value;
       if (!d) break;
-      const p = pointAt(e.clientX, e.clientY);
-      // 相对拖动：起点变化量 = 绝对拍变化量（片段偏移是常量，直接抵消）；按**当前网格**吸附，
-      // 自由模式（`step === null`）就用原始位移。
+      const p = pointAt(clientX, clientY);
       const step = stepAt(p.beat);
       const raw = p.beat - d.originBeat;
       const snapped = step === null ? raw : Math.round(raw / step) * step;
 
-      // 整组一起夹紧：先算出「这组音符还能移动多少」，再统一应用。
-      // 否则边缘的那个音先撞到 0 / 127 停住、其余继续走，音符之间的间距就被拉坏——
-      // 这是拖多选时最典型的数据破坏。
-      const minStart = Math.min(...d.base.map((b) => b.note.start));
-      const minPitch = Math.min(...d.base.map((b) => b.note.pitch));
-      const maxPitch = Math.max(...d.base.map((b) => b.note.pitch));
+      let minStart = Number.POSITIVE_INFINITY;
+      let minPitch = 127;
+      let maxPitch = 0;
+      for (const b of d.base) {
+        if (b.note.start < minStart) minStart = b.note.start;
+        if (b.note.pitch < minPitch) minPitch = b.note.pitch;
+        if (b.note.pitch > maxPitch) maxPitch = b.note.pitch;
+      }
+      if (!Number.isFinite(minStart)) minStart = 0;
       const db = Math.max(snapped, -minStart);
       const dp = Math.min(127 - maxPitch, Math.max(-minPitch, p.pitch - d.originPitch));
 
@@ -802,7 +866,7 @@ function onPointerMove(e: PointerEvent): void {
     case "resize": {
       const r = resizeDrag.value;
       if (!r) break;
-      const p = pointAt(e.clientX, e.clientY);
+      const p = pointAt(clientX, clientY);
       const next = Math.max(MIN_CREATE_BEATS, snapToGrid(r.base + (p.beat - r.originBeat)));
       if (next !== r.next) {
         r.next = next;
@@ -811,19 +875,20 @@ function onPointerMove(e: PointerEvent): void {
       break;
     }
     case "marquee": {
-      marquee.x2 = e.clientX;
-      marquee.y2 = e.clientY;
+      const pt = contentPointOf(clientX, clientY);
+      marquee.curX = pt.x;
+      marquee.curY = pt.y;
       break;
     }
     case "erase": {
-      marquee.x2 = e.clientX;
-      marquee.y2 = e.clientY;
+      const pt = contentPointOf(clientX, clientY);
+      marquee.curX = pt.x;
+      marquee.curY = pt.y;
       const drag = eraseDrag.value;
       if (
         drag &&
         !drag.moved &&
-        (Math.abs(e.clientX - drag.x) > ERASE_DRAG_PX ||
-          Math.abs(e.clientY - drag.y) > ERASE_DRAG_PX)
+        (Math.abs(clientX - drag.x) > ERASE_DRAG_PX || Math.abs(clientY - drag.y) > ERASE_DRAG_PX)
       ) {
         drag.moved = true;
       }
@@ -834,11 +899,68 @@ function onPointerMove(e: PointerEvent): void {
   }
 }
 
+function stepAutoScroll(): void {
+  autoScrollRaf = null;
+  if (!mode.value) return;
+  const el = scroller.value;
+  if (el) {
+    const r = el.getBoundingClientRect();
+    const dx = edgeScrollStep(pointerClient.x, r.left, r.right, AUTO_SCROLL_EDGE_X);
+    const dy = edgeScrollStep(pointerClient.y, r.top, r.bottom, AUTO_SCROLL_EDGE_Y);
+    let scrolled = false;
+    if (dx !== 0) {
+      const maxX = Math.max(0, el.scrollWidth - el.clientWidth);
+      const nextX = Math.min(maxX, Math.max(0, el.scrollLeft + dx));
+      if (Math.abs(nextX - el.scrollLeft) >= 0.5) {
+        applyingScroll = true;
+        el.scrollLeft = nextX;
+        timeline.scrollLeft = nextX;
+        applyingScroll = false;
+        scrolled = true;
+      }
+    }
+    if (dy !== 0) {
+      const maxY = Math.max(0, el.scrollHeight - el.clientHeight);
+      const nextY = Math.min(maxY, Math.max(0, el.scrollTop + dy));
+      if (Math.abs(nextY - el.scrollTop) >= 0.5) {
+        el.scrollTop = nextY;
+        scrollTop.value = nextY;
+        scrolled = true;
+      }
+    }
+    if (scrolled) updateDragAt(pointerClient.x, pointerClient.y);
+  }
+  autoScrollRaf = requestAnimationFrame(stepAutoScroll);
+}
+
+function ensureAutoScroll(): void {
+  if (autoScrollRaf === null) autoScrollRaf = requestAnimationFrame(stepAutoScroll);
+}
+
+function stopAutoScroll(): void {
+  if (autoScrollRaf !== null) {
+    cancelAnimationFrame(autoScrollRaf);
+    autoScrollRaf = null;
+  }
+}
+
+function onPointerMove(e: PointerEvent): void {
+  pointerClient.x = e.clientX;
+  pointerClient.y = e.clientY;
+  updateDragAt(e.clientX, e.clientY);
+}
+
+function onWindowPointerMove(e: PointerEvent): void {
+  if (!mode.value) return;
+  onPointerMove(e);
+}
+
 // ---------------------------------------------------------------------------
 // 指针松开
 // ---------------------------------------------------------------------------
 
 async function onPointerUp(): Promise<void> {
+  stopAutoScroll();
   // 试听收尾放在最前面：无论这次手势是画、是拖、还是点琴键，都要松开那个音。
   keyDragging.value = false;
   stopAudition();
@@ -909,29 +1031,17 @@ async function onPointerUp(): Promise<void> {
     const drag = eraseDrag.value;
     eraseDrag.value = null;
     if (!drag) return;
-    // 原地点击：只删指针下的那个音；拖动过：删掉框内所有音符。
+    // 原地点击：只删指针下的那个音；拖动过：删掉框内所有音符（含滚屏外音符）。
     if (!drag.moved) {
       if (drag.target !== null) await deleteNotes([drag.target]);
       return;
     }
-    const indices: number[] = [];
-    rollEl.value?.querySelectorAll<HTMLElement>(".roll-note").forEach((el) => {
-      if (!intersects(el)) return;
-      const index = Number(el.dataset.index);
-      if (Number.isFinite(index)) indices.push(index);
-    });
-    await deleteNotes(indices);
+    await deleteNotes(notesInMarquee(c));
     return;
   }
 
   if (current === "marquee") {
-    const indices: number[] = [];
-    rollEl.value?.querySelectorAll<HTMLElement>(".roll-note").forEach((el) => {
-      if (!intersects(el)) return;
-      const index = Number(el.dataset.index);
-      if (Number.isFinite(index)) indices.push(index);
-    });
-    selection.setNoteSelection(indices);
+    selection.setNoteSelection(notesInMarquee(c));
     return;
   }
 }
@@ -1250,19 +1360,81 @@ function revealNotes(): void {
   scrollTop.value = el.scrollTop;
 }
 
-// 换片段 / 首次进入时都对准一次。
+// 换片段 / 首次进入时都对准一次；外部替换音符导致全部音符落到当前视口外时也重新对准。
 watch(() => `${selection.trackId}:${selection.clipId}`, () => {
   requestAnimationFrame(revealNotes);
 });
+
+watch(
+  () => clip.value?.notes,
+  (notes) => {
+    if (mode.value || !notes || notes.length === 0) return;
+    const el = scroller.value;
+    if (!el || el.clientHeight <= 0) return;
+    const top = el.scrollTop;
+    const bottom = top + el.clientHeight;
+    const anyVisible = notes.some((n) => {
+      const y = (HIGH - n.pitch) * ROW_H;
+      return y + ROW_H >= top && y <= bottom;
+    });
+    if (!anyVisible) requestAnimationFrame(revealNotes);
+  },
+);
 
 // ---------------------------------------------------------------------------
 // 键盘
 // ---------------------------------------------------------------------------
 
 function onKey(e: KeyboardEvent): void {
-  // 焦点在输入框/文本域里，或用户选了一段文字：这些按键归浏览器（见 `utils/editable.ts`）。
-  if (shouldDeferToBrowser(e)) return;
   const mod = e.metaKey || e.ctrlKey;
+  if (mod && !e.shiftKey && !e.altKey && (e.code === "KeyA" || e.key.toLowerCase() === "a")) {
+    if (isEditableTarget(e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    document.getSelection()?.removeAllRanges();
+    const c = clip.value;
+    if (c && c.notes.length > 0) {
+      selection.setNoteSelection(c.notes.map((_, i) => i));
+    }
+    return;
+  }
+  // 焦点在输入框/文本域里，或用户选了一段文字：其余按键归浏览器（见 `utils/editable.ts`）。
+  if (shouldDeferToBrowser(e)) return;
+  if (!mod && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+    const c = clip.value;
+    const t = trackId.value;
+    const indices = selection.noteIndices;
+    if (!c || t === null || indices.length === 0) return;
+    e.preventDefault();
+    const rawStep = (e.key === "ArrowUp" ? 1 : -1) * (e.shiftKey ? 12 : 1);
+    const valid = indices
+      .map((i) => (i >= 0 && i < c.notes.length ? { index: i, note: c.notes[i]! } : null))
+      .filter((x): x is { index: number; note: Note } => x !== null);
+    if (valid.length === 0) return;
+    let minPitch = 127;
+    let maxPitch = 0;
+    for (const v of valid) {
+      if (v.note.pitch < minPitch) minPitch = v.note.pitch;
+      if (v.note.pitch > maxPitch) maxPitch = v.note.pitch;
+    }
+    const dp = Math.min(127 - maxPitch, Math.max(-minPitch, rawStep));
+    if (dp === 0) return;
+    const entries: NoteEdit[] = valid.map((v) => ({
+      index: v.index,
+      note: { ...v.note, pitch: v.note.pitch + dp },
+    }));
+    const previewPitch = clampPitch(valid[valid.length - 1]!.note.pitch + dp);
+    audition(previewPitch);
+    if (arrowAuditionTimer !== null) window.clearTimeout(arrowAuditionTimer);
+    arrowAuditionTimer = window.setTimeout(() => {
+      arrowAuditionTimer = null;
+      if (!mode.value && !keyDragging.value) stopAudition();
+    }, 180);
+    void store.setNotes(t, c.id, entries).catch((err) => {
+      layout.notify(i18n.t("error.moveNote", { error: String(err) }));
+    });
+    return;
+  }
   if (mod && e.key.toLowerCase() === "c") {
     const c = clip.value;
     const idx = selection.noteIndices;
@@ -1338,7 +1510,8 @@ onMounted(() => {
   // 从别的视图回来时，`selection` 可能停在「有轨道、没片段」的状态（乐谱视图里切轨道不会选片段）。
   // 不补这一步，卷帘会显示「新建片段」空态——看起来就像轨道的片段凭空没了。
   if (selection.clip === null && selection.trackId !== null) focusClip(selection.trackId);
-  window.addEventListener("keydown", onKey);
+  window.addEventListener("keydown", onKey, true);
+  window.addEventListener("pointermove", onWindowPointerMove);
   window.addEventListener("pointerup", onPointerUp);
   window.addEventListener("pointercancel", onPointerUp);
   // 可视区变宽 / 变窄（窗口缩放、面板拖动）都要重新补足刻度。
@@ -1353,7 +1526,13 @@ onMounted(() => {
   });
 });
 onUnmounted(() => {
-  window.removeEventListener("keydown", onKey);
+  stopAutoScroll();
+  if (arrowAuditionTimer !== null) {
+    window.clearTimeout(arrowAuditionTimer);
+    arrowAuditionTimer = null;
+  }
+  window.removeEventListener("keydown", onKey, true);
+  window.removeEventListener("pointermove", onWindowPointerMove);
   window.removeEventListener("pointerup", onPointerUp);
   window.removeEventListener("pointercancel", onPointerUp);
   resizeObserver?.disconnect();
@@ -1455,7 +1634,7 @@ onUnmounted(() => {
             class="roll-note"
             :class="{
               selected: selection.isNoteSelected(i),
-              dragging: moveDrag?.base.some((b) => b.index === i),
+              dragging: moveDrag?.baseMap.has(i),
               legato: !!noteOf(i, n).legato,
               'erase-cursor': layout.tool === 'quick',
             }"
@@ -1494,6 +1673,14 @@ onUnmounted(() => {
             @blur="commitLyric(false)"
             @keydown.enter="onLyricEnter"
             @keydown.esc.stop="lyricEdit = null"
+          />
+
+          <!-- 框选 / 橡皮框选：随卷帘内容一起滚屏与延伸 -->
+          <div
+            v-if="mode === 'marquee' || mode === 'erase'"
+            class="marquee"
+            :class="{ danger: mode === 'erase' }"
+            :style="marqueeStyle"
           />
 
           <div class="playhead" :style="{ left: `${playheadPx}px` }" />
@@ -1553,14 +1740,6 @@ onUnmounted(() => {
         @browse="onBrowseLane"
       />
     </template>
-
-    <!-- 框选 / 橡皮框选：客户端坐标的固定覆盖层 -->
-    <div
-      v-if="mode === 'marquee' || mode === 'erase'"
-      class="marquee"
-      :class="{ danger: mode === 'erase' }"
-      :style="marqueeStyle"
-    />
 
     <!-- 右键菜单：复制 / 剪切 / 粘贴 / 删除 -->
     <ContextMenu
@@ -1864,8 +2043,8 @@ onUnmounted(() => {
   pointer-events: auto;
 }
 .marquee {
-  position: fixed;
-  z-index: 50;
+  position: absolute;
+  z-index: 15;
   border: 1px solid rgb(var(--md-primary));
   background-color: rgb(var(--md-primary) / 0.16);
   pointer-events: none;

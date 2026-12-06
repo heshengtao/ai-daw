@@ -801,6 +801,7 @@ const zh: Record<string, string> = {
   "shortcuts.undo": "撤销",
   "shortcuts.redo": "重做",
   "shortcuts.delete": "删除所选",
+  "shortcuts.selectAll": "全选音符 / 片段",
   "shortcuts.copy": "复制片段",
   "shortcuts.paste": "粘贴片段",
   "shortcuts.save": "保存工程",

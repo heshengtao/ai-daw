@@ -802,6 +802,7 @@ const en: Record<string, string> = {
   "shortcuts.undo": "Undo",
   "shortcuts.redo": "Redo",
   "shortcuts.delete": "Delete selection",
+  "shortcuts.selectAll": "Select all notes / clips",
   "shortcuts.copy": "Copy clip",
   "shortcuts.paste": "Paste clip",
   "shortcuts.save": "Save project",

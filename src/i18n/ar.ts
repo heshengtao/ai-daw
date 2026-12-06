@@ -765,6 +765,7 @@ const ar: Record<string, string> = {
   "shortcuts.undo": "تراجع",
   "shortcuts.redo": "إعادة",
   "shortcuts.delete": "حذف المحدد",
+  "shortcuts.selectAll": "تحديد كل النوتات / المقاطع",
   "shortcuts.copy": "نسخ المقطع",
   "shortcuts.paste": "لصق المقطع",
   "shortcuts.save": "حفظ المشروع",

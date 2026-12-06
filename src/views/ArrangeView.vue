@@ -72,7 +72,7 @@ import type { ContextMenuItem } from "@/components/common/contextMenu";
 import { trackHue } from "@/utils/trackColor";
 import { laneScrollTop } from "@/composables/useLaneScroll";
 import { capturePointer } from "@/utils/pointer";
-import { shouldDeferToBrowser } from "@/utils/editable";
+import { isEditableTarget, shouldDeferToBrowser } from "@/utils/editable";
 import { isMacOS } from "@/utils/platform";
 import { useAiQuickActions } from "@/composables/useAiQuickActions";
 import { pickAudioToOpen } from "@/api/dialogs";
@@ -256,8 +256,10 @@ const resizeDrag = ref<{
   next: number;
   moved: boolean;
 } | null>(null);
-/** 框选矩形（客户端坐标，用于 fixed 覆盖层与相交测试）。 */
-const marquee = reactive({ x1: 0, y1: 0, x2: 0, y2: 0 });
+/** 框选矩形（`lanesEl` 内容区坐标，支持边缘自动滚屏与屏外片段命中）。 */
+const marquee = reactive({ anchorX: 0, anchorY: 0, curX: 0, curY: 0 });
+const pointerClient = { x: 0, y: 0 };
+let autoScrollRaf: number | null = null;
 
 /**
  * 橡皮拖动：按下时的位置 / 是否真的拖动过 / 命中项。
@@ -274,34 +276,64 @@ const eraseDrag = ref<{
 
 const ERASE_DRAG_PX = 4;
 
+/** 客户端坐标 → 轨道网格内容区坐标（夹紧到内容宽高内）。 */
+function contentPointOf(clientX: number, clientY: number): { x: number; y: number } {
+  const el = lanesEl.value;
+  if (!el) return { x: 0, y: 0 };
+  const rect = el.getBoundingClientRect();
+  return {
+    x: Math.min(el.scrollWidth, Math.max(0, clientX - rect.left)),
+    y: Math.min(el.scrollHeight, Math.max(0, clientY - rect.top)),
+  };
+}
+
 /** 开始一次橡皮框选（`target` = 按下的那个片段；空白处为 null）。 */
 function startErase(e: PointerEvent, target: { track: number; clip: number } | null): void {
   e.preventDefault();
+  document.getSelection()?.removeAllRanges();
   if (scroller.value) capturePointer(scroller.value, e.pointerId);
   eraseDrag.value = { x: e.clientX, y: e.clientY, moved: false, target };
-  marquee.x1 = marquee.x2 = e.clientX;
-  marquee.y1 = marquee.y2 = e.clientY;
+  const pt = contentPointOf(e.clientX, e.clientY);
+  marquee.anchorX = marquee.curX = pt.x;
+  marquee.anchorY = marquee.curY = pt.y;
+  pointerClient.x = e.clientX;
+  pointerClient.y = e.clientY;
   mode.value = "erase";
+  ensureAutoScroll();
 }
 
 /** 边缘拖拽的夹取范围（拍）——展开不能超出素材本身。`null` = 还没取回来（不夹）。 */
 const resizeBounds = ref<{ min: number; max: number } | null>(null);
 
 const marqueeStyle = computed(() => ({
-  left: `${Math.min(marquee.x1, marquee.x2)}px`,
-  top: `${Math.min(marquee.y1, marquee.y2)}px`,
-  width: `${Math.abs(marquee.x2 - marquee.x1)}px`,
-  height: `${Math.abs(marquee.y2 - marquee.y1)}px`,
+  left: `${Math.min(marquee.anchorX, marquee.curX)}px`,
+  top: `${Math.min(marquee.anchorY, marquee.curY)}px`,
+  width: `${Math.abs(marquee.curX - marquee.anchorX)}px`,
+  height: `${Math.abs(marquee.curY - marquee.anchorY)}px`,
 }));
 
-/** 框选矩形与某个元素的客户端矩形是否相交。 */
-function intersects(el: Element): boolean {
-  const r = el.getBoundingClientRect();
-  const left = Math.min(marquee.x1, marquee.x2);
-  const right = Math.max(marquee.x1, marquee.x2);
-  const top = Math.min(marquee.y1, marquee.y2);
-  const bottom = Math.max(marquee.y1, marquee.y2);
-  return !(r.right < left || r.left > right || r.bottom < top || r.top > bottom);
+/** 返回当前框选矩形覆盖到的片段引用（基于内容区坐标，包含屏外片段）。 */
+function clipsInMarquee(): ClipSel[] {
+  const boxLeft = Math.min(marquee.anchorX, marquee.curX);
+  const boxRight = Math.max(marquee.anchorX, marquee.curX);
+  const boxTop = Math.min(marquee.anchorY, marquee.curY);
+  const boxBottom = Math.max(marquee.anchorY, marquee.curY);
+  const z = timeline.zoom;
+  const out: ClipSel[] = [];
+  for (let ti = 0; ti < tracks.value.length; ti += 1) {
+    const t = tracks.value[ti]!;
+    const cTop = ti * LANE_H + 8;
+    const cBottom = (ti + 1) * LANE_H - 8;
+    if (cBottom < boxTop || cTop > boxBottom) continue;
+    for (const c of t.clips) {
+      const cLeft = effStart(c) * z;
+      const cRight = cLeft + Math.max(6, effLength(c) * z);
+      if (!(cRight < boxLeft || cLeft > boxRight)) {
+        out.push({ track: t.id, clip: c.id });
+      }
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -533,6 +565,8 @@ function onClipPointerDown(e: PointerEvent, track: Track, clip: Clip): void {
     selection.clipId = clip.id;
   }
 
+  e.preventDefault();
+  document.getSelection()?.removeAllRanges();
   capturePointer(e.currentTarget, e.pointerId);
   const all = tracks.value;
   // 每块记下自己的**轨道下标**：多选整组纵向移动时，各自按同一个位移挪（一起上下）。
@@ -555,7 +589,10 @@ function onClipPointerDown(e: PointerEvent, track: Track, clip: Clip): void {
     anchorIndex: Math.max(0, all.findIndex((x) => x.id === track.id)),
     moved: false,
   };
+  pointerClient.x = e.clientX;
+  pointerClient.y = e.clientY;
   mode.value = "move";
+  ensureAutoScroll();
 }
 
 function onResizePointerDown(
@@ -566,6 +603,8 @@ function onResizePointerDown(
 ): void {
   if (e.button !== 0 || layout.tool === "split") return;
   e.stopPropagation();
+  e.preventDefault();
+  document.getSelection()?.removeAllRanges();
   selection.selectClip(track.id, clip.id);
   capturePointer(e.currentTarget, e.pointerId);
   resizeDrag.value = {
@@ -578,7 +617,10 @@ function onResizePointerDown(
     next: edge === "left" ? clip.start : clip.length,
     moved: false,
   };
+  pointerClient.x = e.clientX;
+  pointerClient.y = e.clientY;
   mode.value = "resize";
+  ensureAutoScroll();
   // 夹取范围：**展开不能超出素材本身**（与剪映一致）。取回来之前先不夹（几十毫秒）。
   resizeBounds.value = null;
   void clipBounds(track.id, clip.id)
@@ -602,19 +644,30 @@ function onLanePointerDown(e: PointerEvent, track: Track): void {
 
   // 顶栏的鼠标模式决定左键的默认含义；Shift/Alt 随时可以临时切到框选。
   if (e.shiftKey || e.altKey || layout.tool === "marquee") {
+    e.preventDefault();
+    document.getSelection()?.removeAllRanges();
     capturePointer(e.currentTarget, e.pointerId);
+    const pt = contentPointOf(e.clientX, e.clientY);
     mode.value = "marquee";
-    marquee.x1 = marquee.x2 = e.clientX;
-    marquee.y1 = marquee.y2 = e.clientY;
+    marquee.anchorX = marquee.curX = pt.x;
+    marquee.anchorY = marquee.curY = pt.y;
+    pointerClient.x = e.clientX;
+    pointerClient.y = e.clientY;
+    ensureAutoScroll();
     return;
   }
 
+  e.preventDefault();
+  document.getSelection()?.removeAllRanges();
   capturePointer(e.currentTarget, e.pointerId);
   selection.selectTrack(track.id);
   create.trackId = track.id;
   create.from = beat;
   create.to = beat;
+  pointerClient.x = e.clientX;
+  pointerClient.y = e.clientY;
   mode.value = "create";
+  ensureAutoScroll();
 }
 
 // ---------------------------------------------------------------------------
@@ -1219,29 +1272,40 @@ function onClipContextMenu(e: MouseEvent, track: Track, clip: Clip): void {
 // 指针移动
 // ---------------------------------------------------------------------------
 
-function onPointerMove(e: PointerEvent): void {
+const AUTO_SCROLL_EDGE_X = 56;
+const AUTO_SCROLL_EDGE_Y = 40;
+
+function edgeScrollStep(coord: number, min: number, max: number, edge: number): number {
+  if (coord > max - edge) return Math.min(36, Math.max(4, (coord - (max - edge)) * 0.4));
+  if (coord < min + edge) return -Math.min(36, Math.max(4, (min + edge - coord) * 0.4));
+  return 0;
+}
+
+function updateDragAt(clientX: number, clientY: number): void {
   switch (mode.value) {
     case "create": {
-      create.to = Math.max(0, snapDelta(beatAt(e.clientX)));
+      create.to = Math.max(0, snapDelta(beatAt(clientX)));
       break;
     }
     case "move": {
       const d = moveDrag.value;
       if (!d) break;
-      // 整组一起夹紧：位移的下限由「这一组里最靠左的片段」决定。
-      // 否则撞到 0 的那块先停、其余继续走，多选拖完片段之间的相对位置就乱了。
-      const minStart = d.base.length > 0 ? Math.min(...d.base.map((b) => b.start)) : 0;
-      const delta = Math.max(snapDelta(beatAt(e.clientX) - d.originBeat), -minStart);
+      let minStart = Number.POSITIVE_INFINITY;
+      let minOrig = Number.POSITIVE_INFINITY;
+      let maxOrig = Number.NEGATIVE_INFINITY;
+      for (const b of d.base) {
+        if (b.start < minStart) minStart = b.start;
+        if (b.trackIndex < minOrig) minOrig = b.trackIndex;
+        if (b.trackIndex > maxOrig) maxOrig = b.trackIndex;
+      }
+      if (!Number.isFinite(minStart)) minStart = 0;
+      const delta = Math.max(snapDelta(beatAt(clientX) - d.originBeat), -minStart);
       if (delta !== d.delta) {
         d.delta = delta;
         d.moved = true;
       }
-      // 纵向：**整组一起**上下移动（多选也能跨轨道）。上不越界（不早于第 0 轨），下最多到
-      // 下界之外的那一格——松手时在那里新建一条轨道接住。
       if (d.base.length > 0) {
-        const minOrig = Math.min(...d.base.map((b) => b.trackIndex));
-        const maxOrig = Math.max(...d.base.map((b) => b.trackIndex));
-        const raw = laneIndexAt(e.clientY) - d.anchorIndex;
+        const raw = laneIndexAt(clientY) - d.anchorIndex;
         const next = Math.min(Math.max(raw, -minOrig), tracks.value.length - maxOrig);
         if (next !== d.deltaTrack) {
           d.deltaTrack = next;
@@ -1255,8 +1319,7 @@ function onPointerMove(e: PointerEvent): void {
       if (!r) break;
       const bounds = resizeBounds.value;
       if (r.edge === "left") {
-        // 左边缘：拖的是新起点；吸附后不能越过右端，也不能越过**素材开头**（展开的极限）。
-        const raw = snapDelta(r.baseStart + (beatAt(e.clientX) - r.originBeat));
+        const raw = snapDelta(r.baseStart + (beatAt(clientX) - r.originBeat));
         const minStart = Math.max(0, bounds?.min ?? 0);
         const maxStart = r.baseStart + r.base - MIN_CREATE_BEATS;
         const next = Math.min(Math.max(minStart, raw), maxStart);
@@ -1265,10 +1328,9 @@ function onPointerMove(e: PointerEvent): void {
           r.moved = true;
         }
       } else {
-        // 右边缘：拖的是新长度；不能越过**素材末尾**（展开的极限）。
         const raw = Math.max(
           MIN_CREATE_BEATS,
-          snapDelta(r.base + (beatAt(e.clientX) - r.originBeat)),
+          snapDelta(r.base + (beatAt(clientX) - r.originBeat)),
         );
         const maxLen = bounds ? Math.max(MIN_CREATE_BEATS, bounds.max - r.baseStart) : Infinity;
         const next = Math.min(raw, maxLen);
@@ -1280,19 +1342,21 @@ function onPointerMove(e: PointerEvent): void {
       break;
     }
     case "marquee": {
-      marquee.x2 = e.clientX;
-      marquee.y2 = e.clientY;
+      const pt = contentPointOf(clientX, clientY);
+      marquee.curX = pt.x;
+      marquee.curY = pt.y;
       break;
     }
     case "erase": {
-      marquee.x2 = e.clientX;
-      marquee.y2 = e.clientY;
+      const pt = contentPointOf(clientX, clientY);
+      marquee.curX = pt.x;
+      marquee.curY = pt.y;
       const drag = eraseDrag.value;
       if (
         drag &&
         !drag.moved &&
-        (Math.abs(e.clientX - drag.x) > ERASE_DRAG_PX ||
-          Math.abs(e.clientY - drag.y) > ERASE_DRAG_PX)
+        (Math.abs(clientX - drag.x) > ERASE_DRAG_PX ||
+          Math.abs(clientY - drag.y) > ERASE_DRAG_PX)
       ) {
         drag.moved = true;
       }
@@ -1303,11 +1367,66 @@ function onPointerMove(e: PointerEvent): void {
   }
 }
 
+function stepAutoScroll(): void {
+  autoScrollRaf = null;
+  if (!mode.value) return;
+  const el = scroller.value;
+  if (el) {
+    const r = el.getBoundingClientRect();
+    const dx = edgeScrollStep(pointerClient.x, r.left + TIMELINE_INSET_PX, r.right, AUTO_SCROLL_EDGE_X);
+    const dy = edgeScrollStep(pointerClient.y, r.top, r.bottom, AUTO_SCROLL_EDGE_Y);
+    let scrolled = false;
+    if (dx !== 0) {
+      const maxX = Math.max(0, el.scrollWidth - el.clientWidth);
+      const nextX = Math.min(maxX, Math.max(0, el.scrollLeft + dx));
+      if (Math.abs(nextX - el.scrollLeft) >= 0.5) {
+        el.scrollLeft = nextX;
+        timeline.scrollLeft = nextX;
+        scrolled = true;
+      }
+    }
+    if (dy !== 0) {
+      const maxY = Math.max(0, el.scrollHeight - el.clientHeight);
+      const nextY = Math.min(maxY, Math.max(0, el.scrollTop + dy));
+      if (Math.abs(nextY - el.scrollTop) >= 0.5) {
+        el.scrollTop = nextY;
+        laneScrollTop.value = nextY;
+        scrolled = true;
+      }
+    }
+    if (scrolled) updateDragAt(pointerClient.x, pointerClient.y);
+  }
+  autoScrollRaf = requestAnimationFrame(stepAutoScroll);
+}
+
+function ensureAutoScroll(): void {
+  if (autoScrollRaf === null) autoScrollRaf = requestAnimationFrame(stepAutoScroll);
+}
+
+function stopAutoScroll(): void {
+  if (autoScrollRaf !== null) {
+    cancelAnimationFrame(autoScrollRaf);
+    autoScrollRaf = null;
+  }
+}
+
+function onPointerMove(e: PointerEvent): void {
+  pointerClient.x = e.clientX;
+  pointerClient.y = e.clientY;
+  updateDragAt(e.clientX, e.clientY);
+}
+
+function onWindowPointerMove(e: PointerEvent): void {
+  if (!mode.value) return;
+  onPointerMove(e);
+}
+
 // ---------------------------------------------------------------------------
 // 指针松开
 // ---------------------------------------------------------------------------
 
 async function onPointerUp(): Promise<void> {
+  stopAutoScroll();
   const current = mode.value;
   mode.value = null;
 
@@ -1397,31 +1516,17 @@ async function onPointerUp(): Promise<void> {
     const drag = eraseDrag.value;
     eraseDrag.value = null;
     if (!drag) return;
-    // 原地点击：只删指针下的那一个；拖动过：删掉框内所有片段。
+    // 原地点击：只删指针下的那一个；拖动过：删掉框内所有片段（含滚屏外片段）。
     if (!drag.moved) {
       if (drag.target) await deleteClips([drag.target]);
       return;
     }
-    const items: { track: number; clip: number }[] = [];
-    lanesEl.value?.querySelectorAll<HTMLElement>(".clip").forEach((el) => {
-      if (!intersects(el)) return;
-      const track = Number(el.dataset.track);
-      const clip = Number(el.dataset.clip);
-      if (Number.isFinite(track) && Number.isFinite(clip)) items.push({ track, clip });
-    });
-    await deleteClips(items);
+    await deleteClips(clipsInMarquee());
     return;
   }
 
   if (current === "marquee") {
-    const refs: ClipSel[] = [];
-    lanesEl.value?.querySelectorAll<HTMLElement>(".clip").forEach((el) => {
-      if (!intersects(el)) return;
-      const track = Number(el.dataset.track);
-      const clip = Number(el.dataset.clip);
-      if (Number.isFinite(track) && Number.isFinite(clip)) refs.push({ track, clip });
-    });
-    selection.setClipSelection(refs);
+    selection.setClipSelection(clipsInMarquee());
   }
 }
 
@@ -1497,12 +1602,24 @@ async function pasteClipAt(trackId: number | null, beat: number | null): Promise
   }
 }
 
-/** Delete / Backspace 删除所选片段；Ctrl/Cmd+C / X / V 复制 / 剪切 / 粘贴。 */
+/** Delete / Backspace 删除所选片段；Ctrl/Cmd+A 全选；Ctrl/Cmd+C / X / V 复制 / 剪切 / 粘贴。 */
 function onKey(e: KeyboardEvent): void {
-  // 焦点在输入框/文本域里，或用户选了一段文字：这些按键归浏览器。
+  const mod = e.metaKey || e.ctrlKey;
+  if (mod && !e.shiftKey && !e.altKey && (e.code === "KeyA" || e.key.toLowerCase() === "a")) {
+    if (isEditableTarget(e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    document.getSelection()?.removeAllRanges();
+    const refs: ClipSel[] = [];
+    for (const t of tracks.value) {
+      for (const c of t.clips) refs.push({ track: t.id, clip: c.id });
+    }
+    if (refs.length > 0) selection.setClipSelection(refs);
+    return;
+  }
+  // 焦点在输入框/文本域里，或用户选了一段文字：其余按键归浏览器。
   // 少了这一关，只要有一条片段被选中，用户选中的文本一按 Cmd+C 就被当成「复制片段」吞掉。
   if (shouldDeferToBrowser(e)) return;
-  const mod = e.metaKey || e.ctrlKey;
   if (mod && e.key.toLowerCase() === "c") {
     const ref = selection.clipRefs;
     if (ref.length !== 1) return;
@@ -1669,9 +1786,10 @@ function coachAi(): void {
 }
 
 onMounted(() => {
+  window.addEventListener("pointermove", onWindowPointerMove);
   window.addEventListener("pointerup", onPointerUp);
   window.addEventListener("pointercancel", onPointerUp);
-  window.addEventListener("keydown", onKey);
+  window.addEventListener("keydown", onKey, true);
   // 可视区变宽 / 变窄（窗口缩放、面板拖动）都要重新补足刻度。
   resizeObserver = new ResizeObserver(reportViewportWidth);
   if (scroller.value) resizeObserver.observe(scroller.value);
@@ -1693,23 +1811,17 @@ onMounted(() => {
   });
 });
 onUnmounted(() => {
+  stopAutoScroll();
+  window.removeEventListener("pointermove", onWindowPointerMove);
   window.removeEventListener("pointerup", onPointerUp);
   window.removeEventListener("pointercancel", onPointerUp);
-  window.removeEventListener("keydown", onKey);
+  window.removeEventListener("keydown", onKey, true);
   resizeObserver?.disconnect();
   resizeObserver = null;
   autoObserver?.disconnect();
   autoObserver = null;
   // 离开编排视图后音轨栏不再需要给底部让位（编辑视图没有自动化车道 / 横向滚动条）。
   layout.arrangeBottomInset = 0;
-  cancelOpenInspector();
-});
-onUnmounted(() => {
-  window.removeEventListener("pointerup", onPointerUp);
-  window.removeEventListener("pointercancel", onPointerUp);
-  window.removeEventListener("keydown", onKey);
-  resizeObserver?.disconnect();
-  resizeObserver = null;
   cancelOpenInspector();
 });
 </script>
@@ -1846,16 +1958,16 @@ onUnmounted(() => {
           还没有轨道——在左侧点「新增轨道」，然后在网格上拖动即可画出片段
         </div>
 
+        <!-- 框选 / 橡皮框选：随时间轴内容一起滚屏与延伸 -->
+        <div
+          v-if="mode === 'marquee' || mode === 'erase'"
+          class="marquee"
+          :class="{ danger: mode === 'erase' }"
+          :style="marqueeStyle"
+        />
+
         <div class="playhead" :style="{ left: `${playheadPx}px` }" />
       </div>
-
-      <!-- 框选 / 橡皮框选：客户端坐标的固定覆盖层 -->
-      <div
-        v-if="mode === 'marquee' || mode === 'erase'"
-        class="marquee"
-        :class="{ danger: mode === 'erase' }"
-        :style="marqueeStyle"
-      />
     </div>
 
     <!-- 空工程：中间一张「从这里开始」的浮卡。
@@ -1932,6 +2044,8 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   background-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .arrange {
   flex: 1;
@@ -2115,8 +2229,8 @@ onUnmounted(() => {
 }
 /* 框选矩形 */
 .marquee {
-  position: fixed;
-  z-index: 50;
+  position: absolute;
+  z-index: 15;
   border: 1px solid rgb(var(--md-primary));
   background-color: rgb(var(--md-primary) / 0.16);
   pointer-events: none;

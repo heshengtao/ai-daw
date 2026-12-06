@@ -765,6 +765,7 @@ const ru: Record<string, string> = {
   "shortcuts.undo": "Отменить",
   "shortcuts.redo": "Повторить",
   "shortcuts.delete": "Удалить выделенное",
+  "shortcuts.selectAll": "Выбрать все ноты / клипы",
   "shortcuts.copy": "Копировать клип",
   "shortcuts.paste": "Вставить клип",
   "shortcuts.save": "Сохранить проект",

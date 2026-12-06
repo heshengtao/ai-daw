@@ -765,6 +765,7 @@ const ko: Record<string, string> = {
   "shortcuts.undo": "실행 취소",
   "shortcuts.redo": "다시 실행",
   "shortcuts.delete": "선택 항목 삭제",
+  "shortcuts.selectAll": "모든 노트 / 클립 선택",
   "shortcuts.copy": "클립 복사",
   "shortcuts.paste": "클립 붙여넣기",
   "shortcuts.save": "프로젝트 저장",
